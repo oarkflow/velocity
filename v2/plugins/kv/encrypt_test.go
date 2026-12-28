@@ -56,7 +56,7 @@ func TestEncrypt_RoundTripAndRawBytesAreNotPlaintext(t *testing.T) {
 	// The RAW bytes actually sitting in the storage backend must NOT be
 	// the plaintext — this is the proof encryption actually happened, not
 	// just that the API still works.
-	raw, ok, err := backend.Get(ctx, []byte("secret-key"))
+	raw, ok, err := backend.Get(ctx, []byte("kv/secret-key"))
 	if err != nil || !ok {
 		t.Fatalf("raw Get: ok=%v err=%v", ok, err)
 	}
@@ -97,7 +97,7 @@ func TestEncrypt_ScanAndIncrAlsoRoundTrip(t *testing.T) {
 	if next != 8 {
 		t.Fatalf("Incr = %d, want 8", next)
 	}
-	raw, _, _ := backend.Get(ctx, []byte("counter"))
+	raw, _, _ := backend.Get(ctx, []byte("kv/counter"))
 	if bytes.Equal(raw, []byte("8")) {
 		t.Fatal("counter's raw storage bytes are plaintext \"8\" — Incr is not encrypting")
 	}
@@ -111,13 +111,13 @@ func TestEncrypt_TamperedCiphertextIsRejected(t *testing.T) {
 	if err := p.Put(ctx, "k", []byte("original value")); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	raw, ok, err := backend.Get(ctx, []byte("k"))
+	raw, ok, err := backend.Get(ctx, []byte("kv/k"))
 	if err != nil || !ok {
 		t.Fatalf("raw Get: ok=%v err=%v", ok, err)
 	}
 	tampered := append([]byte(nil), raw...)
 	tampered[len(tampered)-1] ^= 0xFF // flip a bit in the auth tag
-	if err := backend.Put(ctx, api.Entry{Key: []byte("k"), Value: tampered}); err != nil {
+	if err := backend.Put(ctx, api.Entry{Key: []byte("kv/k"), Value: tampered}); err != nil {
 		t.Fatalf("writing tampered bytes: %v", err)
 	}
 
@@ -160,7 +160,7 @@ func TestEncrypt_DisabledByDefaultIsUnchanged(t *testing.T) {
 	if err := p.Put(ctx, "plain", []byte("hello")); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	raw, ok, err := backend.Get(ctx, []byte("plain"))
+	raw, ok, err := backend.Get(ctx, []byte("kv/plain"))
 	if err != nil || !ok || string(raw) != "hello" {
 		t.Fatalf("raw bytes should be plaintext \"hello\" by default, got %q, ok=%v err=%v", raw, ok, err)
 	}

@@ -83,9 +83,9 @@ func TestTenants_NoTenantInContextIsUnchangedGlobalBehavior(t *testing.T) {
 	// tenant is in context — i.e. this is genuinely the same global
 	// keyspace as before tenancy existed, not silently tenant-scoped to
 	// some default.
-	raw, ok, err := p.storage.Get(ctx, []byte("global-key"))
+	raw, ok, err := p.storage.Get(ctx, []byte("kv/global-key"))
 	if err != nil || !ok || string(raw) != "global-value" {
-		t.Fatalf("expected raw backend key %q to exist untouched, got %q, %v, %v", "global-key", raw, ok, err)
+		t.Fatalf("expected raw backend key %q (kv namespace, no tenant prefix) to exist, got %q, %v, %v", "global-key", raw, ok, err)
 	}
 }
 

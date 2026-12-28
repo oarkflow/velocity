@@ -25,9 +25,12 @@ package raft
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"os"
 	"sync"
 	"time"
 
@@ -128,6 +131,8 @@ type Raft struct {
 	electionTimeoutMax time.Duration
 	heartbeatInterval  time.Duration
 	rpcTimeout         time.Duration
+	clusterToken       string
+	clientTLS          *tls.Config
 
 	server *rpcServer
 
@@ -168,16 +173,21 @@ func (r *Raft) isBlocked(addr string) bool {
 
 // Config bundles NewRaft's tunables.
 type Config struct {
-	ID                 string
-	BindAddr           string
-	Peers              []peerInfo
-	Storage            api.StorageBackend
-	FSM                api.RaftFSM
-	Logger             api.Logger
-	ElectionTimeoutMin time.Duration
-	ElectionTimeoutMax time.Duration
-	HeartbeatInterval  time.Duration
-	RPCTimeout         time.Duration
+	ID                   string
+	BindAddr             string
+	ClusterToken         string
+	AllowUnauthenticated bool
+	TLSCertFile          string
+	TLSKeyFile           string
+	TLSCAFile            string
+	Peers                []peerInfo
+	Storage              api.StorageBackend
+	FSM                  api.RaftFSM
+	Logger               api.Logger
+	ElectionTimeoutMin   time.Duration
+	ElectionTimeoutMax   time.Duration
+	HeartbeatInterval    time.Duration
+	RPCTimeout           time.Duration
 }
 
 // NewRaft constructs and starts one Raft node: loads any persisted
@@ -198,6 +208,26 @@ func NewRaft(cfg Config) (*Raft, error) {
 	}
 	if cfg.RPCTimeout == 0 {
 		cfg.RPCTimeout = 500 * time.Millisecond
+	}
+	if cfg.HeartbeatInterval < 0 || cfg.ElectionTimeoutMin < 0 || cfg.ElectionTimeoutMax < cfg.ElectionTimeoutMin {
+		return nil, fmt.Errorf("raft: invalid timeouts")
+	}
+	if err := refuseNonLoopback("raft", cfg.BindAddr, cfg.ClusterToken != "" || cfg.TLSCertFile != "", cfg.AllowUnauthenticated); err != nil {
+		return nil, err
+	}
+	// duplicate/self peer check
+	seenPeers := map[string]bool{}
+	for _, p := range cfg.Peers {
+		if p.id == "" || p.addr == "" {
+			return nil, fmt.Errorf("raft: peer id/addr required")
+		}
+		if p.id == cfg.ID {
+			return nil, fmt.Errorf("raft: peer list contains self")
+		}
+		if seenPeers[p.id] {
+			return nil, fmt.Errorf("raft: duplicate peer %q", p.id)
+		}
+		seenPeers[p.id] = true
 	}
 
 	ctx := context.Background()
@@ -234,10 +264,34 @@ func NewRaft(cfg Config) (*Raft, error) {
 		applySignal:        make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
 		rng:                rand.New(rand.NewSource(time.Now().UnixNano())),
+		clusterToken:       cfg.ClusterToken,
 	}
 	r.resetElectionDeadlineLocked()
 
-	server, err := newRPCServer(cfg.BindAddr, r.rpcHandle)
+	var serverTLS, clientTLS *tls.Config
+	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("raft: TLS keypair: %w", err)
+		}
+		serverTLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		clientTLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		if cfg.TLSCAFile != "" {
+			caPEM, err := os.ReadFile(cfg.TLSCAFile)
+			if err != nil {
+				return nil, err
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return nil, fmt.Errorf("raft: invalid CA file")
+			}
+			serverTLS.ClientCAs = pool
+			serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
+			clientTLS.RootCAs = pool
+		}
+	}
+	r.clientTLS = clientTLS
+	server, err := newRPCServerAuth(cfg.BindAddr, r.rpcHandle, cfg.ClusterToken, serverTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -302,15 +356,15 @@ func (r *Raft) Propose(ctx context.Context, data []byte) error {
 	idx := lastIdx + 1
 	term := r.currentTerm
 	entry := LogEntry{Term: term, Index: idx, Data: data}
+	if err := persistLogEntry(context.Background(), r.sb, entry); err != nil {
+		r.mu.Unlock()
+		return err
+	}
 	r.log = append(r.log, entry)
 	waitCh := make(chan error, 1)
 	r.proposeWaiters[idx] = append(r.proposeWaiters[idx], waitCh)
 	peers := append([]peerInfo{}, r.peers...)
 	r.mu.Unlock()
-
-	if err := persistLogEntry(context.Background(), r.sb, entry); err != nil {
-		return err
-	}
 
 	if len(peers) == 0 {
 		r.mu.Lock()
@@ -398,7 +452,14 @@ func (r *Raft) applyPending() {
 
 		var applyErr error
 		if r.fsm != nil {
-			applyErr = r.fsm.Apply(entry.Data)
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						applyErr = fmt.Errorf("raft: FSM panic: %v", rec)
+					}
+				}()
+				applyErr = r.fsm.Apply(entry.Data)
+			}()
 		}
 
 		r.mu.Lock()
@@ -425,8 +486,14 @@ func (r *Raft) startElection() {
 	r.resetElectionDeadlineLocked()
 	lastIdx, lastTerm := r.lastLogInfoLocked()
 	peers := append([]peerInfo{}, r.peers...)
-	_ = persistTerm(context.Background(), r.sb, term)
-	_ = persistVotedFor(context.Background(), r.sb, r.id)
+	if err := persistTerm(context.Background(), r.sb, term); err != nil {
+		r.mu.Unlock()
+		return
+	}
+	if err := persistVotedFor(context.Background(), r.sb, r.id); err != nil {
+		r.mu.Unlock()
+		return
+	}
 	majority := (len(r.peers)+1)/2 + 1
 	r.mu.Unlock()
 
@@ -449,7 +516,7 @@ func (r *Raft) startElection() {
 			}
 			req := RequestVoteReq{Term: term, CandidateID: r.id, LastLogIndex: lastIdx, LastLogTerm: lastTerm}
 			var resp RequestVoteResp
-			if err := rpcCall(p.addr, kindRequestVote, req, &resp, r.rpcTimeout); err != nil {
+			if err := rpcCallAuth(p.addr, kindRequestVote, req, &resp, r.rpcTimeout, r.clusterToken, r.id, r.clientTLS); err != nil {
 				return
 			}
 
@@ -574,7 +641,7 @@ func (r *Raft) replicateToPeer(p peerInfo, term int64) {
 	r.mu.Unlock()
 
 	var resp AppendEntriesResp
-	if err := rpcCall(p.addr, kindAppendEntries, req, &resp, r.rpcTimeout); err != nil {
+	if err := rpcCallAuth(p.addr, kindAppendEntries, req, &resp, r.rpcTimeout, r.clusterToken, r.id, r.clientTLS); err != nil {
 		return
 	}
 
@@ -638,18 +705,53 @@ func (r *Raft) advanceCommitIndexLocked(term int64) {
 
 // ---- RPC handlers (follower/candidate side) ----
 
-func (r *Raft) rpcHandle(kind byte, body []byte) (any, error) {
+func (r *Raft) isPeer(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.peers {
+		if p.id == id {
+			return true
+		}
+	}
+	return len(r.peers) == 0 && id == r.id
+}
+func (r *Raft) rpcHandle(kind byte, body []byte) (resp any, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			resp, err = nil, fmt.Errorf("raft: handler panic recovered: %v", rec)
+		}
+	}()
 	switch kind {
 	case kindRequestVote:
 		var req RequestVoteReq
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, err
 		}
+		if req.Term < 0 || req.LastLogIndex < 0 || req.LastLogTerm < 0 || req.CandidateID == "" {
+			return nil, fmt.Errorf("raft: invalid RequestVote")
+		}
+		if !r.isPeer(req.CandidateID) {
+			return nil, fmt.Errorf("raft: candidate %q not in peer allowlist", req.CandidateID)
+		}
 		return r.handleRequestVote(req), nil
 	case kindAppendEntries:
 		var req AppendEntriesReq
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, err
+		}
+		if req.Term < 0 || req.PrevLogIndex < 0 || req.PrevLogTerm < 0 || req.LeaderCommit < 0 || req.LeaderID == "" {
+			return nil, fmt.Errorf("raft: invalid AppendEntries")
+		}
+		if len(req.Entries) > 10000 {
+			return nil, fmt.Errorf("raft: too many entries")
+		}
+		for i, e := range req.Entries {
+			if e.Index != req.PrevLogIndex+1+int64(i) || e.Term < 0 || e.Term > req.Term || len(e.Data) > 16<<20 {
+				return nil, fmt.Errorf("raft: invalid log entry at %d", i)
+			}
+		}
+		if !r.isPeer(req.LeaderID) {
+			return nil, fmt.Errorf("raft: leader %q not in peer allowlist", req.LeaderID)
 		}
 		return r.handleAppendEntries(req), nil
 	default:
@@ -672,8 +774,10 @@ func (r *Raft) handleRequestVote(req RequestVoteReq) RequestVoteResp {
 	logOK := req.LastLogTerm > lastTerm || (req.LastLogTerm == lastTerm && req.LastLogIndex >= lastIdx)
 
 	if (r.votedFor == "" || r.votedFor == req.CandidateID) && logOK {
+		if err := persistVotedFor(context.Background(), r.sb, req.CandidateID); err != nil {
+			return RequestVoteResp{Term: r.currentTerm, VoteGranted: false}
+		}
 		r.votedFor = req.CandidateID
-		_ = persistVotedFor(context.Background(), r.sb, req.CandidateID)
 		r.resetElectionDeadlineLocked()
 		return RequestVoteResp{Term: r.currentTerm, VoteGranted: true}
 	}
@@ -718,12 +822,19 @@ func (r *Raft) handleAppendEntries(req AppendEntriesReq) AppendEntriesResp {
 			if r.termAtLocked(idx) == e.Term {
 				continue
 			}
+			if idx <= r.commitIndex || idx <= r.lastApplied {
+				return AppendEntriesResp{Term: r.currentTerm, Success: false, ConflictIndex: r.commitIndex + 1}
+			}
+			if err := truncateLogFrom(context.Background(), r.sb, idx, lastIdx); err != nil {
+				return AppendEntriesResp{Term: r.currentTerm, Success: false}
+			}
 			r.log = r.log[:idx-1]
-			_ = truncateLogFrom(context.Background(), r.sb, idx, lastIdx)
 			lastIdx = idx - 1
 		}
+		if err := persistLogEntry(context.Background(), r.sb, e); err != nil {
+			return AppendEntriesResp{Term: r.currentTerm, Success: false}
+		}
 		r.log = append(r.log, e)
-		_ = persistLogEntry(context.Background(), r.sb, e)
 		lastIdx = idx
 	}
 
@@ -785,3 +896,73 @@ func (r *Raft) lastIndexOfTermLocked(term int64) int64 {
 	}
 	return 0
 }
+
+// AddPeer/RemovePeer: basic dynamic membership (persisted peer list is
+// caller's config responsibility; not joint consensus — see report limits).
+func (r *Raft) AddPeer(id, addr string) error {
+	if id == "" || addr == "" || id == r.id {
+		return fmt.Errorf("raft: invalid peer")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.peers {
+		if p.id == id {
+			return fmt.Errorf("raft: peer exists")
+		}
+	}
+	r.peers = append(r.peers, peerInfo{id: id, addr: addr})
+	lastIdx, _ := r.lastLogInfoLocked()
+	if r.nextIndex == nil {
+		r.nextIndex = map[string]int64{}
+	}
+	if r.matchIndex == nil {
+		r.matchIndex = map[string]int64{}
+	}
+	r.nextIndex[id] = lastIdx + 1
+	r.matchIndex[id] = 0
+	return nil
+}
+func (r *Raft) RemovePeer(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, p := range r.peers {
+		if p.id == id {
+			r.peers = append(r.peers[:i], r.peers[i+1:]...)
+			delete(r.nextIndex, id)
+			delete(r.matchIndex, id)
+			return nil
+		}
+	}
+	return fmt.Errorf("raft: peer not found")
+}
+func (r *Raft) Peers() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.peers))
+	for i, p := range r.peers {
+		out[i] = p.id + "@" + p.addr
+	}
+	return out
+}
+func (r *Raft) Snapshot() (int64, int64, []byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var entries []LogEntry
+	for _, e := range r.log {
+		if e.Index <= r.commitIndex {
+			entries = append(entries, e)
+		}
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	var lastTerm int64
+	if len(entries) > 0 {
+		lastTerm = entries[len(entries)-1].Term
+	}
+	return r.commitIndex, lastTerm, data, nil
+}
+
+var _ api.RaftMembershipService = (*Raft)(nil)
+var _ api.RaftSnapshotService = (*Raft)(nil)

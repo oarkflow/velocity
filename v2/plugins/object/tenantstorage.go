@@ -75,6 +75,51 @@ func (t *tenantScope) Snapshot(ctx context.Context) (api.Snapshot, error) {
 // Close is a no-op: tenantScope never owns the underlying backend.
 func (t *tenantScope) Close() error { return nil }
 
+func (t *tenantScope) GetString(ctx context.Context, key string) ([]byte, bool, error) {
+	scoped := string(t.prefix) + key
+	if sk, ok := t.backend.(api.StringKeyedGetter); ok {
+		return sk.GetString(ctx, scoped)
+	}
+	return t.backend.Get(ctx, []byte(scoped))
+}
+
+func (t *tenantScope) GetInto(ctx context.Context, key string, dst []byte) ([]byte, bool, error) {
+	scoped := string(t.prefix) + key
+	if bg, ok := t.backend.(api.BufferGetter); ok {
+		return bg.GetInto(ctx, scoped, dst)
+	}
+	v, found, err := t.backend.Get(ctx, []byte(scoped))
+	if err != nil || !found {
+		return dst[:0], found, err
+	}
+	return append(dst[:0], v...), true, nil
+}
+
+func (t *tenantScope) GetWithExpiry(ctx context.Context, key []byte) ([]byte, bool, int64, error) {
+	if eg, ok := t.backend.(api.ExpiryGetter); ok {
+		return eg.GetWithExpiry(ctx, t.scopeKey(key))
+	}
+	v, found, err := t.backend.Get(ctx, t.scopeKey(key))
+	return v, found, 0, err
+}
+
+// ScanFrom forwards api.RangedScanner with scoped prefix/start.
+func (t *tenantScope) ScanFrom(ctx context.Context, prefix, startKey []byte, maxKeys int) (api.Iterator, error) {
+	rs, ok := t.backend.(api.RangedScanner)
+	if !ok {
+		return nil, api.ErrRangeUnsupported
+	}
+	scopedStart := startKey
+	if len(startKey) > 0 {
+		scopedStart = t.scopeKey(startKey)
+	}
+	it, err := rs.ScanFrom(ctx, t.scopeKey(prefix), scopedStart, maxKeys)
+	if err != nil {
+		return nil, err
+	}
+	return &tenantIterator{it: it, stripLen: len(t.prefix)}, nil
+}
+
 var _ api.StorageBackend = (*tenantScope)(nil)
 
 type tenantIterator struct {
@@ -82,7 +127,13 @@ type tenantIterator struct {
 	stripLen int
 }
 
-func (i *tenantIterator) Next() bool    { return i.it.Next() }
+func (i *tenantIterator) Next() bool { return i.it.Next() }
+func (i *tenantIterator) ExpiresAt() int64 {
+	if ei, ok := i.it.(api.ExpiryIterator); ok {
+		return ei.ExpiresAt()
+	}
+	return 0
+}
 func (i *tenantIterator) Key() []byte   { return i.it.Key()[i.stripLen:] }
 func (i *tenantIterator) Value() []byte { return i.it.Value() }
 func (i *tenantIterator) Err() error    { return i.it.Err() }

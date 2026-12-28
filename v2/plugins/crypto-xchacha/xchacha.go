@@ -18,6 +18,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -72,12 +75,20 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 			return fmt.Errorf("%s: invalid configured key: %w", pluginName, err)
 		}
 		key = parsed
-	} else {
+	} else if cfg.Bool("ephemeral_key", false) || cfg.Bool("allow_ephemeral_key", false) {
 		key = make([]byte, chacha20poly1305.KeySize)
 		if _, err := io.ReadFull(rand.Reader, key); err != nil {
 			return fmt.Errorf("%s: generating ephemeral key: %w", pluginName, err)
 		}
-		p.log.Warn(pluginName + ": no \"key\" configured — generated a random ephemeral master key for this process only; data encrypted this run is unrecoverable after restart. Set config.key for a real deployment.")
+		p.log.Warn(pluginName + ": EPHEMERAL KEY explicitly configured — data encrypted this run is unrecoverable after restart.")
+	} else {
+		kf := cfg.String("key_file", "data/velocity-crypto.key")
+		loaded, err := loadOrCreateKeyFile(kf, ParseKeyString)
+		if err != nil {
+			return fmt.Errorf("%s: loading/creating stable key file %q: %w", pluginName, kf, err)
+		}
+		key = loaded
+		p.log.Info(pluginName+": using stable key file", "key_file", kf)
 	}
 
 	a, err := chacha20poly1305.NewX(key)
@@ -102,6 +113,7 @@ func (p *Plugin) Stop(ctx context.Context) error {
 	for i := range p.masterKey {
 		p.masterKey[i] = 0
 	}
+	p.aead = nil
 	return nil
 }
 
@@ -138,6 +150,9 @@ var _ api.CryptoProvider = (*providerAdapter)(nil)
 func (p *Plugin) encrypt(plaintext, aad []byte) ([]byte, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.aead == nil {
+		return nil, fmt.Errorf("%s: not initialized", pluginName)
+	}
 	nonce := make([]byte, p.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
@@ -152,6 +167,9 @@ func (p *Plugin) encrypt(plaintext, aad []byte) ([]byte, error) {
 func (p *Plugin) decrypt(data, aad []byte) ([]byte, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.aead == nil {
+		return nil, fmt.Errorf("%s: not initialized", pluginName)
+	}
 	nonceSize := p.aead.NonceSize()
 	if len(data) < nonceSize {
 		return nil, fmt.Errorf("%s: ciphertext too short", pluginName)
@@ -187,9 +205,11 @@ func (p *Plugin) DeriveObjectKey(objectID string, salt []byte) ([]byte, error) {
 // --- streaming: length-prefixed sealed chunks ---
 
 type encryptWriteCloser struct {
-	p   *Plugin
-	w   io.Writer
-	buf []byte
+	p      *Plugin
+	w      io.Writer
+	buf    []byte
+	seq    uint64
+	closed bool
 }
 
 func (p *Plugin) newEncryptWriteCloser(w io.Writer) io.WriteCloser {
@@ -220,7 +240,8 @@ func (e *encryptWriteCloser) flushChunk() error {
 	if len(e.buf) == 0 {
 		return nil
 	}
-	sealed, err := e.p.encrypt(e.buf, nil)
+	sealed, err := e.p.encrypt(e.buf, []byte(fmt.Sprintf("stream:%d", e.seq)))
+	e.seq++
 	if err != nil {
 		return err
 	}
@@ -237,7 +258,25 @@ func (e *encryptWriteCloser) flushChunk() error {
 }
 
 func (e *encryptWriteCloser) Close() error {
-	return e.flushChunk()
+	if e.closed {
+		return nil
+	}
+	e.closed = true
+	if err := e.flushChunk(); err != nil {
+		return err
+	}
+	// final empty chunk authenticates end-of-stream (truncation detection)
+	sealed, err := e.p.encrypt(nil, []byte(fmt.Sprintf("stream:%d:final", e.seq)))
+	if err != nil {
+		return err
+	}
+	var lp [4]byte
+	putUint32(lp[:], uint32(len(sealed)))
+	if _, err := e.w.Write(lp[:]); err != nil {
+		return err
+	}
+	_, err = e.w.Write(sealed)
+	return err
 }
 
 type decryptReader struct {
@@ -246,6 +285,8 @@ type decryptReader struct {
 	buf  []byte
 	err  error
 	head [4]byte
+	seq  uint64
+	done bool
 }
 
 func (p *Plugin) newDecryptReader(r io.Reader) io.Reader {
@@ -258,23 +299,39 @@ func (d *decryptReader) Read(out []byte) (int, error) {
 	}
 	if len(d.buf) == 0 {
 		if _, err := io.ReadFull(d.r, d.head[:]); err != nil {
+			if err == io.EOF && !d.done {
+				err = fmt.Errorf("%s: truncated stream (missing final chunk)", pluginName)
+			}
 			if err == io.ErrUnexpectedEOF {
-				err = io.EOF
+				err = fmt.Errorf("%s: truncated stream", pluginName)
 			}
 			d.err = err
 			return 0, err
 		}
 		n := getUint32(d.head[:])
+		if n > ChunkSize+1024 {
+			d.err = fmt.Errorf("%s: stream chunk too large %d", pluginName, n)
+			return 0, d.err
+		}
 		sealed := make([]byte, n)
 		if _, err := io.ReadFull(d.r, sealed); err != nil {
 			d.err = err
 			return 0, err
 		}
-		plain, err := d.p.decrypt(sealed, nil)
+		plain, err := d.p.decrypt(sealed, []byte(fmt.Sprintf("stream:%d", d.seq)))
 		if err != nil {
-			d.err = err
-			return 0, err
+			// try final marker
+			fp, ferr := d.p.decrypt(sealed, []byte(fmt.Sprintf("stream:%d:final", d.seq)))
+			if ferr != nil {
+				d.err = err
+				return 0, err
+			}
+			_ = fp
+			d.done = true
+			d.err = io.EOF
+			return 0, io.EOF
 		}
+		d.seq++
 		d.buf = plain
 	}
 	n := copy(out, d.buf)
@@ -309,4 +366,49 @@ func ParseKeyString(value string) ([]byte, error) {
 		return []byte(value), nil
 	}
 	return nil, fmt.Errorf("expected %d-byte key (raw/base64/hex), got %d bytes", chacha20poly1305.KeySize, len(value))
+}
+
+func loadOrCreateKeyFile(path string, parse func(string) ([]byte, error)) ([]byte, error) {
+	if path == "" {
+		path = "data/velocity-crypto.key"
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		return parse(strings.TrimSpace(string(b)))
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			b, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return nil, rerr
+			}
+			return parse(strings.TrimSpace(string(b)))
+		}
+		return nil, err
+	}
+	if _, err := f.WriteString(hex.EncodeToString(key) + "\n"); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return key, nil
 }

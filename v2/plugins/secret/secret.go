@@ -16,8 +16,10 @@ package secret
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -28,12 +30,15 @@ import (
 
 const pluginName = "secret"
 
+var errNotFound = errors.New("secret not found")
+
 // record is the on-disk shape for one sealed secret version.
 type record struct {
-	Version   int       `json:"version"`
-	Sealed    []byte    `json:"sealed"`
-	Checksum  string    `json:"checksum"` // sha256 hex of the plaintext, verified on read
-	CreatedAt time.Time `json:"created_at"`
+	Version        int       `json:"version"`
+	Sealed         []byte    `json:"sealed"`
+	Checksum       string    `json:"checksum,omitempty"`        // legacy plaintext hash; never written anymore
+	SealedChecksum string    `json:"sealed_checksum,omitempty"` // sha256 of ciphertext (no plaintext oracle)
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // Plugin implements api.Plugin and api.SecretService.
@@ -105,7 +110,10 @@ func (p *Plugin) Set(ctx context.Context, name string, value []byte) (int, error
 
 	latest, err := p.latestVersion(ctx, name)
 	if err != nil {
-		latest = 0 // not found yet — this Set creates version 1
+		if !errors.Is(err, errNotFound) {
+			return 0, err
+		}
+		latest = 0
 	}
 	version := latest + 1
 
@@ -140,48 +148,82 @@ func (p *Plugin) Get(ctx context.Context, name string, version int) ([]byte, err
 }
 
 func (p *Plugin) Versions(ctx context.Context, name string) ([]api.SecretVersion, error) {
-	it, err := p.storageFor(ctx).Scan(ctx, []byte(versionPrefix(name)))
-	if err != nil {
-		return nil, err
-	}
-	defer it.Close()
-
 	var out []api.SecretVersion
-	for it.Next() {
-		var rec record
-		if err := json.Unmarshal(it.Value(), &rec); err != nil {
-			return nil, fmt.Errorf("%s: corrupt version record for %q: %w", pluginName, name, err)
+	seen := map[int]bool{}
+	for _, prefix := range []string{versionPrefix(name), legacyVersionPrefix(name)} {
+		it, err := p.storageFor(ctx).Scan(ctx, []byte(prefix))
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, api.SecretVersion{Version: rec.Version, Value: rec.Sealed, CreatedAt: rec.CreatedAt})
-	}
-	if err := it.Err(); err != nil {
-		return nil, err
+		for it.Next() {
+			rest := string(it.Key())[len(prefix):]
+			exact := rest != ""
+			for _, c := range rest {
+				if c < '0' || c > '9' {
+					exact = false
+				}
+			}
+			if !exact {
+				continue
+			}
+			var rec record
+			if err := json.Unmarshal(it.Value(), &rec); err != nil {
+				it.Close()
+				return nil, fmt.Errorf("%s: corrupt version record for %q: %w", pluginName, name, err)
+			}
+			if seen[rec.Version] {
+				continue
+			}
+			seen[rec.Version] = true
+			out = append(out, api.SecretVersion{Version: rec.Version, Value: rec.Sealed, CreatedAt: rec.CreatedAt})
+		}
+		if err := it.Err(); err != nil {
+			it.Close()
+			return nil, err
+		}
+		it.Close()
 	}
 	return out, nil
 }
 
 func (p *Plugin) Delete(ctx context.Context, name string) error {
-	it, err := p.storageFor(ctx).Scan(ctx, []byte(versionPrefix(name)))
-	if err != nil {
-		return err
-	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	var keys [][]byte
-	for it.Next() {
-		keys = append(keys, append([]byte(nil), it.Key()...))
+	for _, prefix := range []string{versionPrefix(name), legacyVersionPrefix(name)} {
+		it, err := p.storageFor(ctx).Scan(ctx, []byte(prefix))
+		if err != nil {
+			return err
+		}
+		for it.Next() {
+			k := string(it.Key())
+			rest := k[len(prefix):]
+			if rest == "" {
+				continue
+			}
+			exact := true
+			for _, c := range rest {
+				if c < '0' || c > '9' {
+					exact = false
+					break
+				}
+			}
+			if exact {
+				keys = append(keys, append([]byte(nil), it.Key()...))
+			}
+		}
+		if err := it.Err(); err != nil {
+			it.Close()
+			return err
+		}
+		it.Close()
 	}
-	closeErr := it.Close()
-	if err := it.Err(); err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-
-	ops := make([]api.BatchOp, 0, len(keys)+1)
+	ops := make([]api.BatchOp, 0, len(keys)+2)
 	for _, key := range keys {
 		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: key}})
 	}
 	ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: latestKey(name)}})
+	ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: legacyLatestKey(name)}})
 	return p.storageFor(ctx).Batch(ctx, ops)
 }
 
@@ -210,12 +252,12 @@ func (p *Plugin) Rotate(ctx context.Context, name string) error {
 // --- internals ---
 
 func (p *Plugin) putVersion(ctx context.Context, name string, version int, plaintext []byte) error {
-	sealed, err := p.crypto.Encrypt(ctx, plaintext, aad(name, version))
+	sealed, err := p.crypto.Encrypt(ctx, plaintext, aadFor(ctx, name, version))
 	if err != nil {
 		return fmt.Errorf("%s: sealing %q v%d: %w", pluginName, name, version, err)
 	}
-	sum := sha256.Sum256(plaintext)
-	rec := record{Version: version, Sealed: sealed, Checksum: hex.EncodeToString(sum[:]), CreatedAt: time.Now().UTC()}
+	sum := sha256.Sum256(sealed)
+	rec := record{Version: version, Sealed: sealed, SealedChecksum: hex.EncodeToString(sum[:]), CreatedAt: time.Now().UTC()}
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -225,6 +267,9 @@ func (p *Plugin) putVersion(ctx context.Context, name string, version int, plain
 
 func (p *Plugin) getVersionPlain(ctx context.Context, name string, version int) ([]byte, error) {
 	data, ok, err := p.storageFor(ctx).Get(ctx, versionKey(name, version))
+	if err == nil && !ok {
+		data, ok, err = p.storageFor(ctx).Get(ctx, legacyVersionKey(name, version))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -235,13 +280,18 @@ func (p *Plugin) getVersionPlain(ctx context.Context, name string, version int) 
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return nil, fmt.Errorf("%s: corrupt version record for %q: %w", pluginName, name, err)
 	}
-	plaintext, err := p.crypto.Decrypt(ctx, rec.Sealed, aad(name, version))
+	if rec.SealedChecksum != "" {
+		sum := sha256.Sum256(rec.Sealed)
+		if hex.EncodeToString(sum[:]) != rec.SealedChecksum {
+			return nil, fmt.Errorf("%s: %q v%d failed sealed checksum verification", pluginName, name, version)
+		}
+	}
+	plaintext, err := p.crypto.Decrypt(ctx, rec.Sealed, aadFor(ctx, name, version))
+	if err != nil {
+		plaintext, err = p.crypto.Decrypt(ctx, rec.Sealed, aad(name, version)) // legacy AAD
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: unsealing %q v%d: %w", pluginName, name, version, err)
-	}
-	sum := sha256.Sum256(plaintext)
-	if hex.EncodeToString(sum[:]) != rec.Checksum {
-		return nil, fmt.Errorf("%s: %q v%d failed checksum verification — possible tampering or corruption", pluginName, name, version)
 	}
 	return plaintext, nil
 }
@@ -252,7 +302,13 @@ func (p *Plugin) latestVersion(ctx context.Context, name string) (int, error) {
 		return 0, err
 	}
 	if !ok {
-		return 0, fmt.Errorf("%s: %q not found", pluginName, name)
+		data, ok, err = p.storageFor(ctx).Get(ctx, legacyLatestKey(name))
+		if err != nil {
+			return 0, err
+		}
+	}
+	if !ok {
+		return 0, fmt.Errorf("%w: %s: %q not found", errNotFound, pluginName, name)
 	}
 	v, err := strconv.Atoi(string(data))
 	if err != nil {
@@ -261,18 +317,19 @@ func (p *Plugin) latestVersion(ctx context.Context, name string) (int, error) {
 	return v, nil
 }
 
+func encName(name string) string { return base64.RawURLEncoding.EncodeToString([]byte(name)) }
 func versionKey(name string, version int) []byte {
+	return []byte(fmt.Sprintf("secret2/%s/v/%d", encName(name), version))
+}
+func versionPrefix(name string) string { return fmt.Sprintf("secret2/%s/v/", encName(name)) }
+func latestKey(name string) []byte     { return []byte(fmt.Sprintf("secret2/%s/latest", encName(name))) }
+func legacyVersionKey(name string, version int) []byte {
 	return []byte(fmt.Sprintf("secret/%s/v/%d", name, version))
 }
-
-func versionPrefix(name string) string {
-	return fmt.Sprintf("secret/%s/v/", name)
-}
-
-func latestKey(name string) []byte {
-	return []byte(fmt.Sprintf("secret/%s/latest", name))
-}
-
-func aad(name string, version int) []byte {
-	return []byte(fmt.Sprintf("secret:%s:%d", name, version))
+func legacyVersionPrefix(name string) string { return fmt.Sprintf("secret/%s/v/", name) }
+func legacyLatestKey(name string) []byte     { return []byte(fmt.Sprintf("secret/%s/latest", name)) }
+func aad(name string, version int) []byte    { return []byte(fmt.Sprintf("secret:%s:%d", name, version)) }
+func aadFor(ctx context.Context, name string, version int) []byte {
+	tenant, _ := api.TenantFromContext(ctx)
+	return []byte(fmt.Sprintf("secret:%s:%s:%d", tenant, name, version))
 }

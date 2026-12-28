@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"sync/atomic"
 	"time"
 
@@ -59,7 +61,7 @@ func (p *Plugin) recordViolation(ctx context.Context, rule, resource, severity s
 		Detail:   map[string]any{"rule": rule, "severity": severity},
 	})
 
-	p.maybeDeliverWebhook(ctx, v)
+	go p.maybeDeliverWebhook(context.Background(), v)
 }
 
 // maybeDeliverWebhook sends v to the configured violation_webhook_url,
@@ -72,6 +74,12 @@ func (p *Plugin) recordViolation(ctx context.Context, rule, resource, severity s
 // webhook fired.
 func (p *Plugin) maybeDeliverWebhook(ctx context.Context, v api.Violation) {
 	if p.violationWebhookURL == "" {
+		return
+	}
+	if err := p.validateViolationWebhook(p.violationWebhookURL); err != nil {
+		if p.log != nil {
+			p.log.Warn("compliance: refusing violation webhook URL", "err", err)
+		}
 		return
 	}
 	if !p.allowWebhookDelivery() {
@@ -158,4 +166,28 @@ func (p *Plugin) ListViolations(ctx context.Context, resource string) ([]api.Vio
 		return nil, fmt.Errorf("compliance: iterating violations: %w", err)
 	}
 	return out, nil
+}
+
+func (p *Plugin) validateViolationWebhook(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("invalid webhook URL")
+	}
+	host := u.Hostname()
+	isLoop := host == "localhost"
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			isLoop = true
+		}
+		if ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("webhook IP refused")
+		}
+		if ip.IsPrivate() && !p.allowPrivateWebhook {
+			return fmt.Errorf("private webhook IP refused")
+		}
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoop) {
+		return fmt.Errorf("webhook must be https")
+	}
+	return nil
 }

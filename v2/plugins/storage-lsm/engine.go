@@ -41,6 +41,7 @@ package lsm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -117,18 +118,40 @@ func WithCommitInterval(d time.Duration) Option {
 }
 
 // Engine is the concrete api.StorageBackend.
+// memSnapshot is a rotated (immutable) memtable being flushed to an
+// SSTable outside the engine lock. Reads consult it between the live
+// memtable and the SSTables until the flush installs.
+type memSnapshot struct {
+	table map[string]entryValue
+	keys  []string // sorted
+}
+
 type Engine struct {
 	mu       sync.RWMutex
 	memtable map[string]entryValue
-	memSize  int64
+	// sortedKeys is the memtable's keys in ascending order, maintained by
+	// insertion on first write of a key. It makes ScanFrom a binary seek
+	// + page walk instead of collecting and sorting the whole memtable
+	// per page (measured 2.04MB/op for a 10-key page over 50k keys).
+	sortedKeys []string
+	memSize    int64
+	immutables []*memSnapshot // newest first
 
 	sstables []*sstable // newest first (index 0 = highest seq)
 	nextSeq  int64
 
-	dir     string
-	walPath string
-	w       *wal
-	closed  bool
+	dir      string
+	walPath  string
+	w        *wal
+	closed   bool
+	lockFile *os.File
+
+	// flushMu serializes flush/compaction rotations. The expensive work
+	// (SSTable build/merge, fsyncs) happens WITHOUT mu held, so reads and
+	// writes proceed during a flush; only the triggering caller waits.
+	flushMu sync.Mutex
+
+	activeWriters atomic.Int64
 
 	flushThreshold      int64
 	compactionThreshold int
@@ -140,11 +163,28 @@ type Engine struct {
 	bloomSkipCount  atomic.Int64
 }
 
+// noteWriter registers an in-flight writer for group-commit coalescing.
+// Called at Put/Delete/Batch entry, BEFORE acquiring mu, so writers queued
+// on mu still count as concurrent.
+func (e *Engine) noteWriter() func() {
+	e.activeWriters.Add(1)
+	return func() { e.activeWriters.Add(-1) }
+}
+
+func (e *Engine) markCoalesce(w *wal) {
+	if e.activeWriters.Load() > 1 {
+		w.markConcurrent()
+	}
+}
+
 // Open constructs (or reopens) a durable Engine rooted at dir: loads any
 // existing SSTable files, then replays wal.log on top (which only ever
 // contains writes made since the last successful flush, since a flush
 // truncates the WAL only after its SSTable is durably in place).
 func Open(dir string, alwaysSync bool, opts ...Option) (*Engine, error) {
+	if dir == "" {
+		return nil, errors.New("lsm: dir must not be empty (refusing to silently use a temp dir for durable data)")
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -158,25 +198,114 @@ func Open(dir string, alwaysSync bool, opts ...Option) (*Engine, error) {
 	for _, o := range opts {
 		o(e)
 	}
+	if e.commitInterval < 0 {
+		return nil, errors.New("lsm: commit interval must not be negative")
+	}
 
-	if err := e.loadSSTables(); err != nil {
+	// Inter-process lock: two engines on one dir would interleave WAL
+	// appends and collide on SSTable sequence numbers. flock is released
+	// by the OS on process death, so a crashed owner's lock never goes
+	// stale (unlike a PID file).
+	lockPath := filepath.Join(dir, "LOCK")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := platformLock(lf); err != nil {
+		lf.Close()
+		return nil, fmt.Errorf("lsm: data dir %q is already open by another engine/process: %w", dir, err)
+	}
+	e.lockFile = lf
+	fail := func(err error) (*Engine, error) {
+		for _, st := range e.sstables {
+			st.unref()
+		}
+		platformUnlock(lf)
+		lf.Close()
 		return nil, err
 	}
 
-	recs, err := replayWAL(e.walPath)
+	// Clean stray temp files from interrupted flush/compaction.
+	if tmps, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); tmps != nil {
+		for _, t := range tmps {
+			os.Remove(t)
+		}
+	}
+
+	if err := e.loadSSTables(); err != nil {
+		return fail(err)
+	}
+
+	// Replay rotated WAL segments (oldest first), then the live WAL.
+	// Each file's torn tail is truncated before anything appends to it,
+	// so post-recovery writes can never land behind garbage.
+	segments, err := walSegments(dir)
 	if err != nil {
-		return nil, err
+		return fail(err)
+	}
+	for _, seg := range segments {
+		if err := e.replayAndTruncate(seg); err != nil {
+			return fail(err)
+		}
+		if seq, ok := parseWALSegmentSeq(filepath.Base(seg)); ok && seq >= e.nextSeq {
+			e.nextSeq = seq + 1
+		}
+	}
+	if err := e.replayAndTruncate(e.walPath); err != nil {
+		return fail(err)
+	}
+
+	w, err := openWAL(e.walPath, alwaysSync, e.fsyncMode, e.commitInterval)
+	if err == nil {
+		w.activeWriters = &e.activeWriters
+	}
+	if err != nil {
+		return fail(err)
+	}
+	e.w = w
+	if err := syncDir(dir); err != nil {
+		w.close()
+		return fail(err)
+	}
+	return e, nil
+}
+
+func (e *Engine) replayAndTruncate(path string) error {
+	recs, validLen, err := replayWAL(path)
+	if err != nil {
+		return err
 	}
 	for _, r := range recs {
 		e.applyRecordToMemtable(r)
 	}
+	return truncateWALFile(path, validLen)
+}
 
-	w, err := openWAL(e.walPath, alwaysSync, e.fsyncMode, e.commitInterval)
+// walSegments lists rotated WAL segment files in replay order.
+func walSegments(dir string) ([]string, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "wal-*.log"))
 	if err != nil {
 		return nil, err
 	}
-	e.w = w
-	return e, nil
+	sort.Slice(matches, func(i, j int) bool {
+		si, _ := parseWALSegmentSeq(filepath.Base(matches[i]))
+		sj, _ := parseWALSegmentSeq(filepath.Base(matches[j]))
+		return si < sj
+	})
+	return matches, nil
+}
+
+func walSegmentName(dir string, seq int64) string {
+	return filepath.Join(dir, fmt.Sprintf("wal-%020d.log", seq))
+}
+
+func parseWALSegmentSeq(base string) (int64, bool) {
+	if !strings.HasPrefix(base, "wal-") || !strings.HasSuffix(base, ".log") {
+		return 0, false
+	}
+	var n int64
+	_, err := fmt.Sscanf(base[4:len(base)-4], "%d", &n)
+	return n, err == nil
 }
 
 // loadSSTables globs dir for "sstable-*.sst" files (a stray "*.sst.tmp"
@@ -197,7 +326,7 @@ func (e *Engine) loadSSTables() error {
 	for _, m := range matches {
 		seq, ok := parseSSTableSeq(filepath.Base(m))
 		if !ok {
-			continue
+			return fmt.Errorf("lsm: unparseable sstable filename %q (refusing to silently skip data)", m)
 		}
 		all = append(all, found{seq: seq, path: m})
 	}
@@ -222,15 +351,38 @@ func (e *Engine) applyRecordToMemtable(r record) {
 	var oldSize int64
 	if existed {
 		oldSize = int64(len(key) + len(old.value))
+	} else {
+		// First sight of this key in the memtable: insert into the
+		// sorted key list (binary search; append-fast for sequential
+		// keys, memmove of string headers otherwise).
+		pos := sort.SearchStrings(e.sortedKeys, key)
+		e.sortedKeys = append(e.sortedKeys, "")
+		copy(e.sortedKeys[pos+1:], e.sortedKeys[pos:])
+		e.sortedKeys[pos] = key
 	}
 	switch r.Kind {
 	case recPut:
-		e.memtable[key] = entryValue{value: r.Value, expiresAt: r.ExpiresAt}
-		e.memSize += int64(len(key)+len(r.Value)) - oldSize
+		// Copy: the caller may reuse/mutate its slice after Put.
+		val := make([]byte, len(r.Value))
+		copy(val, r.Value)
+		e.memtable[key] = entryValue{value: val, expiresAt: r.ExpiresAt}
+		e.memSize += int64(len(key)+len(val)) - oldSize
 	case recDelete:
 		e.memtable[key] = entryValue{deleted: true}
 		e.memSize += int64(len(key)) - oldSize
 	}
+}
+
+// validateWrite rejects writes that would otherwise be silently wrong:
+// negative TTL (was: immortal) and empty keys.
+func validateWrite(key []byte, ttl time.Duration) error {
+	if len(key) == 0 {
+		return errors.New("lsm: key must not be empty")
+	}
+	if ttl < 0 {
+		return fmt.Errorf("lsm: TTL must not be negative (got %s)", ttl)
+	}
+	return nil
 }
 
 func (e *Engine) Get(ctx context.Context, key []byte) ([]byte, bool, error) {
@@ -265,9 +417,17 @@ func (e *Engine) GetInto(ctx context.Context, key string, dst []byte) ([]byte, b
 func (e *Engine) getIntoLocked(key string, dst []byte) ([]byte, bool, error) {
 	if v, ok := e.memtable[key]; ok {
 		if v.deleted || isExpired(v.expiresAt) {
-			return dst, false, nil
+			return dst[:0], false, nil
 		}
 		return append(dst[:0], v.value...), true, nil
+	}
+	for _, imm := range e.immutables {
+		if v, ok := imm.table[key]; ok {
+			if v.deleted || isExpired(v.expiresAt) {
+				return dst[:0], false, nil
+			}
+			return append(dst[:0], v.value...), true, nil
+		}
 	}
 	for _, st := range e.sstables {
 		// Consult the Bloom filter before the index: it can prove absence
@@ -282,17 +442,57 @@ func (e *Engine) getIntoLocked(key string, dst []byte) ([]byte, bool, error) {
 			continue
 		}
 		if ie.kind == recDelete || isExpired(ie.expiresAt) {
-			return dst, false, nil
+			return dst[:0], false, nil
 		}
-		// Read straight into dst. Going through st.get would allocate a
-		// value-sized slice that is then copied and thrown away.
-		out, err := st.readValueInto(ie.offset, dst)
+		out, err := st.readValueIntoFor(key, ie, dst)
 		if err != nil {
 			return dst, false, err
 		}
 		return out, true, nil
 	}
-	return dst, false, nil
+	return dst[:0], false, nil
+}
+
+// GetWithExpiry implements api.ExpiryGetter.
+func (e *Engine) GetWithExpiry(ctx context.Context, key []byte) ([]byte, bool, int64, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	k := string(key)
+	if v, ok := e.memtable[k]; ok {
+		if v.deleted || isExpired(v.expiresAt) {
+			return nil, false, 0, nil
+		}
+		out := make([]byte, len(v.value))
+		copy(out, v.value)
+		return out, true, v.expiresAt, nil
+	}
+	for _, imm := range e.immutables {
+		if v, ok := imm.table[k]; ok {
+			if v.deleted || isExpired(v.expiresAt) {
+				return nil, false, 0, nil
+			}
+			out := make([]byte, len(v.value))
+			copy(out, v.value)
+			return out, true, v.expiresAt, nil
+		}
+	}
+	for _, st := range e.sstables {
+		val, kind, expiresAt, found, skipped, err := st.get(k)
+		if skipped {
+			e.bloomSkipCount.Add(1)
+		}
+		if err != nil {
+			return nil, false, 0, err
+		}
+		if !found {
+			continue
+		}
+		if kind == recDelete || isExpired(expiresAt) {
+			return nil, false, 0, nil
+		}
+		return val, true, expiresAt, nil
+	}
+	return nil, false, 0, nil
 }
 
 func (e *Engine) getLocked(key string) ([]byte, bool, error) {
@@ -307,6 +507,16 @@ func (e *Engine) getLocked(key string) ([]byte, bool, error) {
 		out := make([]byte, len(v.value))
 		copy(out, v.value)
 		return out, true, nil
+	}
+	for _, imm := range e.immutables {
+		if v, ok := imm.table[key]; ok {
+			if v.deleted || isExpired(v.expiresAt) {
+				return nil, false, nil
+			}
+			out := make([]byte, len(v.value))
+			copy(out, v.value)
+			return out, true, nil
+		}
 	}
 	for _, st := range e.sstables {
 		val, kind, expiresAt, found, skipped, err := st.get(key)
@@ -338,6 +548,10 @@ func (e *Engine) getLocked(key string) ([]byte, bool, error) {
 // swaps e.w for a new WAL (see truncateWALLocked) can never cause this
 // call to wait on the wrong wal instance.
 func (e *Engine) Put(ctx context.Context, ent api.Entry) error {
+	defer e.noteWriter()()
+	if err := validateWrite(ent.Key, ent.TTL); err != nil {
+		return err
+	}
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -345,16 +559,19 @@ func (e *Engine) Put(ctx context.Context, ent api.Entry) error {
 	}
 	r := record{Kind: recPut, Key: ent.Key, Value: ent.Value, ExpiresAt: nowExpiry(ent.TTL)}
 	w := e.w
+	e.markCoalesce(w)
 	gen, err := w.stage(r)
 	if err != nil {
 		e.mu.Unlock()
 		return err
 	}
 	e.applyRecordToMemtable(r)
-	flushErr := e.maybeFlushLocked()
+	needFlush := e.memSize >= e.flushThreshold
 	e.mu.Unlock()
-	if flushErr != nil {
-		return flushErr
+	if needFlush {
+		if err := e.flushRotated(false); err != nil {
+			return err
+		}
 	}
 	if w.alwaysSync {
 		return w.waitForSync(gen)
@@ -365,6 +582,10 @@ func (e *Engine) Put(ctx context.Context, ent api.Entry) error {
 // Delete follows the same stage-under-lock, sync-outside-lock pattern as
 // Put — see its doc comment.
 func (e *Engine) Delete(ctx context.Context, key []byte) error {
+	defer e.noteWriter()()
+	if len(key) == 0 {
+		return errors.New("lsm: key must not be empty")
+	}
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -372,16 +593,19 @@ func (e *Engine) Delete(ctx context.Context, key []byte) error {
 	}
 	r := record{Kind: recDelete, Key: key}
 	w := e.w
+	e.markCoalesce(w)
 	gen, err := w.stage(r)
 	if err != nil {
 		e.mu.Unlock()
 		return err
 	}
 	e.applyRecordToMemtable(r)
-	flushErr := e.maybeFlushLocked()
+	needFlush := e.memSize >= e.flushThreshold
 	e.mu.Unlock()
-	if flushErr != nil {
-		return flushErr
+	if needFlush {
+		if err := e.flushRotated(false); err != nil {
+			return err
+		}
 	}
 	if w.alwaysSync {
 		return w.waitForSync(gen)
@@ -389,67 +613,56 @@ func (e *Engine) Delete(ctx context.Context, key []byte) error {
 	return nil
 }
 
-// Batch applies every op atomically to the memtable: all WAL records are
-// staged first, then waitForSync commits them as one group — unconditionally,
-// regardless of the alwaysSync setting, since a batch is documented as
-// always durable — and only then are they applied to the memtable, so a
-// mid-batch WAL failure never leaves the memtable partially mutated.
-//
-// This uses waitForSync rather than calling sync() directly for the same
-// reason Put/Delete do: waitForSync first checks whether the target
-// generation is already covered before touching the file again, which
-// matters if a concurrent flush already closed this exact wal instance
-// out from under us (see truncateWALLocked) — calling the raw, unchecked
-// sync() in that situation would fail with "file already closed" even
-// though the data is already durable. See wal.go's type doc for why this
-// is safe: every stage() across every caller is serialized through e.mu,
-// so a wal's generation counter is frozen before it can ever be closed.
+// Batch is crash-atomic and linearizable: ops are staged as batch records
+// plus one commit record (replay applies all or none), applied to the
+// memtable under the same lock hold that staged them (so no concurrent
+// Put can be overwritten by an earlier-staged batch, and readers never see
+// a partial batch), then fsynced before returning — unconditionally,
+// regardless of alwaysSync. If the fsync fails, the batch is visible in
+// this process but may not survive a crash; the error says so by being
+// returned, and a retry of Sync can still make it durable.
 func (e *Engine) Batch(ctx context.Context, ops []api.BatchOp) error {
+	defer e.noteWriter()()
+	recs := make([]record, 0, len(ops))
+	for _, op := range ops {
+		if op.Delete {
+			if len(op.Entry.Key) == 0 {
+				return errors.New("lsm: key must not be empty")
+			}
+			recs = append(recs, record{Kind: recDelete, Key: op.Entry.Key})
+		} else {
+			if err := validateWrite(op.Entry.Key, op.Entry.TTL); err != nil {
+				return err
+			}
+			recs = append(recs, record{Kind: recPut, Key: op.Entry.Key, Value: op.Entry.Value, ExpiresAt: nowExpiry(op.Entry.TTL)})
+		}
+	}
+	if len(recs) == 0 {
+		return nil
+	}
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return os.ErrClosed
 	}
-	recs := make([]record, 0, len(ops))
-	for _, op := range ops {
-		if op.Delete {
-			recs = append(recs, record{Kind: recDelete, Key: op.Entry.Key})
-		} else {
-			recs = append(recs, record{Kind: recPut, Key: op.Entry.Key, Value: op.Entry.Value, ExpiresAt: nowExpiry(op.Entry.TTL)})
-		}
-	}
 	w := e.w
-	var lastGen uint64
-	for _, r := range recs {
-		gen, err := w.stage(r)
-		if err != nil {
-			e.mu.Unlock()
-			return err
-		}
-		lastGen = gen
+	e.markCoalesce(w)
+	gen, err := w.stageBatch(recs)
+	if err != nil {
+		e.mu.Unlock()
+		return err
 	}
-	e.mu.Unlock()
-
-	if len(recs) > 0 {
-		if err := w.waitForSync(lastGen); err != nil {
-			return err
-		}
-	}
-
-	e.mu.Lock()
 	for _, r := range recs {
 		e.applyRecordToMemtable(r)
 	}
-	flushErr := e.maybeFlushLocked()
+	needFlush := e.memSize >= e.flushThreshold
 	e.mu.Unlock()
-	return flushErr
-}
-
-func (e *Engine) maybeFlushLocked() error {
-	if e.memSize < e.flushThreshold {
-		return nil
+	if needFlush {
+		if err := e.flushRotated(false); err != nil {
+			return err
+		}
 	}
-	return e.flushLocked()
+	return w.waitForSync(gen)
 }
 
 // scanCand is one key's winning version during a Scan: either a pointer
@@ -457,7 +670,8 @@ func (e *Engine) maybeFlushLocked() error {
 // or an inline memtable value.
 type scanCand struct {
 	st        *sstable
-	off       int64
+	key       string
+	ie        sstIndexEntry
 	mem       []byte
 	expiresAt int64
 	deleted   bool
@@ -503,9 +717,14 @@ func (e *Engine) scanFrom(ctx context.Context, prefix, startKey []byte, maxKeys 
 	// Sources are listed in PRECEDENCE order: the first source holding a key
 	// wins it. The memtable holds the newest writes, so it comes first; then
 	// the sstables, newest-seq first (e.sstables is already newest-first).
-	sources := make([]scanSource, 0, len(e.sstables)+1)
-	if mem := e.memSource(p, lo, maxKeys); mem != nil {
+	sources := make([]scanSource, 0, len(e.sstables)+1+len(e.immutables))
+	if mem := sortedSource(e.sortedKeys, p, lo, e.memtable); mem != nil {
 		sources = append(sources, *mem)
+	}
+	for _, imm := range e.immutables {
+		if src := sortedSource(imm.keys, p, lo, imm.table); src != nil {
+			sources = append(sources, *src)
+		}
 	}
 	for _, st := range e.sstables {
 		loPos, hi := st.keyRange(p)
@@ -588,9 +807,10 @@ func (e *Engine) scanFrom(ctx context.Context, prefix, startKey []byte, maxKeys 
 // collected+ sorted prefix keys (values held inline), or an sstable's key
 // slice (values read lazily from disk). A nil st means "memtable".
 type scanSource struct {
-	st   *sstable
-	keys []string
-	pos  int
+	st    *sstable
+	keys  []string
+	pos   int
+	table map[string]entryValue // memtable/immutable source; nil for sstable
 }
 
 // memSource collects the memtable keys matching prefix and >= lo, sorted.
@@ -603,25 +823,46 @@ type scanSource struct {
 // LIVE value in an sstable — resurrecting a deleted key. scanFrom's own
 // maxKeys check already stops the merge early, which bounds the output; this
 // source must stay complete for correctness.
-func (e *Engine) memSource(prefix, lo string, maxKeys int) *scanSource {
-	if len(e.memtable) == 0 {
+// sortedSource returns a scanSource over an already-sorted key list,
+// seeked by binary search to max(prefix, lo) and bounded to the prefix
+// range. No collection, no sort, no per-page allocation of the keyspace:
+// the merge cursor advances only as far as the page requires (tombstones
+// beyond the page are never touched, and tombstones within it correctly
+// shadow older layers because the cursor reaches them in order).
+func sortedSource(keys []string, prefix, lo string, table map[string]entryValue) *scanSource {
+	start := prefix
+	if lo > start {
+		start = lo
+	}
+	loPos := sort.SearchStrings(keys, start)
+	hi := loPos
+	// Upper bound: first key >= prefix with last byte incremented; fall
+	// back to linear prefix check only for the boundary via Search on
+	// prefixUpper.
+	if upper, ok := prefixUpperBound(prefix); ok {
+		hi = sort.SearchStrings(keys, upper)
+		if hi < loPos {
+			hi = loPos
+		}
+	} else {
+		hi = len(keys)
+	}
+	if loPos >= hi {
 		return nil
 	}
-	keys := make([]string, 0, 16)
-	for k := range e.memtable {
-		if !strings.HasPrefix(k, prefix) {
-			continue
-		}
-		if lo != "" && k < lo {
-			continue
-		}
-		keys = append(keys, k)
+	return &scanSource{keys: keys[loPos:hi], table: table}
+}
+
+func prefixUpperBound(prefix string) (string, bool) {
+	b := []byte(prefix)
+	for len(b) > 0 && b[len(b)-1] == 0xff {
+		b = b[:len(b)-1]
 	}
-	if len(keys) == 0 {
-		return nil
+	if len(b) == 0 {
+		return "", false
 	}
-	sort.Strings(keys)
-	return &scanSource{keys: keys}
+	b[len(b)-1]++
+	return string(b), true
 }
 
 func (e *Engine) candFor(s *scanSource, key string) (scanCand, bool) {
@@ -630,13 +871,16 @@ func (e *Engine) candFor(s *scanSource, key string) (scanCand, bool) {
 		if ie.kind == recDelete {
 			return scanCand{}, false
 		}
-		return scanCand{st: s.st, off: ie.offset, expiresAt: ie.expiresAt}, !isExpired(ie.expiresAt)
+		return scanCand{st: s.st, key: key, ie: ie, expiresAt: ie.expiresAt}, !isExpired(ie.expiresAt)
 	}
-	v, ok := e.memtable[key]
+	v, ok := s.table[key]
 	if !ok || v.deleted || isExpired(v.expiresAt) {
 		return scanCand{}, false
 	}
-	return scanCand{mem: v.value, expiresAt: v.expiresAt}, true
+	// Copy: the iterator must not alias live memtable memory.
+	cp := make([]byte, len(v.value))
+	copy(cp, v.value)
+	return scanCand{mem: cp, expiresAt: v.expiresAt}, true
 }
 
 // ScanFrom implements api.RangedScanner: a Scan that starts at startKey
@@ -663,16 +907,30 @@ func (it *lazyIterator) Next() bool {
 	return it.pos < len(it.keys)
 }
 func (it *lazyIterator) Key() []byte {
+	if it.pos < 0 || it.pos >= len(it.keys) {
+		return nil
+	}
 	it.keyBuf = append(it.keyBuf[:0], it.keys[it.pos]...)
 	return it.keyBuf
+}
+
+// ExpiresAt implements api.ExpiryIterator.
+func (it *lazyIterator) ExpiresAt() int64 {
+	if it.pos < 0 || it.pos >= len(it.cands) {
+		return 0
+	}
+	return it.cands[it.pos].expiresAt
 }
 func (it *lazyIterator) Value() []byte {
 	if it.loaded {
 		return it.val
 	}
+	if it.pos < 0 || it.pos >= len(it.cands) {
+		return nil
+	}
 	c := it.cands[it.pos]
 	if c.st != nil {
-		v, err := c.st.readValueAt(c.off)
+		v, err := c.st.readValueFor(c.key, c.ie)
 		if err != nil {
 			it.err = err
 			return nil
@@ -708,7 +966,9 @@ func (s *snapshot) Get(key []byte) ([]byte, bool, error) {
 	if !ok || v.deleted || isExpired(v.expiresAt) {
 		return nil, false, nil
 	}
-	return v.value, true, nil
+	out := make([]byte, len(v.value))
+	copy(out, v.value)
+	return out, true, nil
 }
 func (s *snapshot) Release() {}
 
@@ -731,53 +991,72 @@ func (e *Engine) Snapshot(ctx context.Context) (api.Snapshot, error) {
 			merged[k] = entryValue{value: v, expiresAt: ie.expiresAt}
 		}
 	}
+	for i := len(e.immutables) - 1; i >= 0; i-- {
+		for k, v := range e.immutables[i].table {
+			if !v.deleted {
+				cp := make([]byte, len(v.value))
+				copy(cp, v.value)
+				v.value = cp
+			}
+			merged[k] = v
+		}
+	}
 	for k, v := range e.memtable {
+		if !v.deleted {
+			cp := make([]byte, len(v.value))
+			copy(cp, v.value)
+			v.value = cp
+		}
 		merged[k] = v
 	}
 	return &snapshot{data: merged}, nil
 }
 
 func (e *Engine) Close() error {
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.closed {
+		e.mu.Unlock()
 		return nil
 	}
-	if err := e.flushLocked(); err != nil {
+	e.closed = true
+	e.mu.Unlock()
+	// Flush whatever remains (force), with mu released during the build.
+	if err := e.flushRotatedLocked(true); err != nil {
 		return err
 	}
-	e.closed = true
+	e.mu.Lock()
 	for _, st := range e.sstables {
 		st.unref()
 	}
 	e.sstables = nil
-	return e.w.close()
+	w := e.w
+	e.mu.Unlock()
+	err := w.close()
+	if e.lockFile != nil {
+		platformUnlock(e.lockFile)
+		e.lockFile.Close()
+		e.lockFile = nil
+	}
+	return err
 }
 
-// Checkpoint flushes the current memtable to a new SSTable and truncates
-// the WAL — the direct successor to the pre-upgrade engine's
-// snapshot-and-truncate Checkpoint, now backed by a real SSTable instead
-// of a flat snapshot file. External callers (plugin.go's periodic
-// checkpoint loop) see identical behavior: after Checkpoint returns, the
-// WAL is empty and every write up to that point survives a reopen.
+// Checkpoint flushes the current memtable to a new SSTable. After it
+// returns, every write up to the rotation survives a reopen from the
+// SSTable alone; writes after the rotation live in the fresh WAL.
 func (e *Engine) Checkpoint(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.flushLocked()
+	e.mu.RLock()
+	closed := e.closed
+	e.mu.RUnlock()
+	if closed {
+		return os.ErrClosed
+	}
+	return e.flushRotated(true)
 }
 
-// Sync blocks until every write staged so far is durably on disk, and
-// returns the error (if any) of the fsync that covered it. This is the
-// durability barrier callers of the commit-coalescing mode use when they
-// need a real sync point (before acknowledging a batch to a client, at a
-// transaction boundary, before shutdown): Put/Delete with
-// alwaysSync=false return after staging, and Sync is how a caller later
-// says "everything up to here must now survive a crash".
-//
-// It routes through the same group-commit waitForSync protocol as every
-// other sync in this engine, so calling it is never worse than one fsync
-// even if the commit pump just performed one (that round is waited for,
-// not repeated).
+// Sync blocks until every write staged so far is durably on disk. See
+// wal.sync for the group-commit protocol.
 func (e *Engine) Sync(ctx context.Context) error {
 	e.mu.RLock()
 	if e.closed {
@@ -789,81 +1068,120 @@ func (e *Engine) Sync(ctx context.Context) error {
 	return w.sync()
 }
 
-// flushLocked writes the current memtable (including tombstones — they
-// must persist into the SSTable to keep shadowing whatever older tables
-// might hold the same key) to a new, immutable SSTable, and only after
-// that file is durably renamed into place does it truncate the WAL. A
-// crash at any point before the rename leaves the WAL as the sole source
-// of truth (replayed whole on the next Open); a crash any time after
-// leaves the new SSTable as the source of truth and an empty WAL. There is
-// no window where data exists in neither place.
-func (e *Engine) flushLocked() error {
-	if len(e.memtable) == 0 {
+// flushRotated rotates the memtable + WAL segment under mu (fast), then
+// builds the SSTable WITHOUT mu held so reads/writes proceed; only the
+// triggering caller waits. force flushes even below threshold
+// (Checkpoint/Close). The rotated WAL segment is deleted only after the
+// SSTable rename + directory fsync, so a crash at any point leaves the
+// data in the segment, the SSTable, or both (replay is idempotent) —
+// never neither.
+func (e *Engine) flushRotated(force bool) error {
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
+	return e.flushRotatedLocked(force)
+}
+
+// flushRotatedLocked requires flushMu held.
+func (e *Engine) flushRotatedLocked(force bool) error {
+	e.mu.Lock()
+	if len(e.memtable) == 0 || (!force && e.memSize < e.flushThreshold) {
+		e.mu.Unlock()
 		return nil
 	}
+	imm := &memSnapshot{table: e.memtable, keys: e.sortedKeys}
+	e.memtable = make(map[string]entryValue)
+	e.sortedKeys = nil
+	e.memSize = 0
+	e.immutables = append([]*memSnapshot{imm}, e.immutables...)
+	seq := e.nextSeq
+	e.nextSeq++
+	segPath := walSegmentName(e.dir, seq)
+	oldW := e.w
+	// Rotate the WAL: rename live file to the segment, open a fresh one.
+	// The old fd stays open (append mode) until closed below; no new
+	// records stage into it because e.w is swapped under mu and staging
+	// is serialized by mu.
+	rotateErr := os.Rename(e.walPath, segPath)
+	var newW *wal
+	if rotateErr == nil {
+		newW, rotateErr = openWAL(e.walPath, oldW.alwaysSync, oldW.fsyncMode, e.commitInterval)
+		if rotateErr == nil {
+			newW.activeWriters = &e.activeWriters
+		}
+	}
+	if rotateErr != nil {
+		// Roll back rotation so the engine stays usable.
+		e.memtable, e.sortedKeys = imm.table, imm.keys
+		e.immutables = e.immutables[1:]
+		for _, k := range imm.keys {
+			e.memSize += int64(len(k) + len(imm.table[k].value))
+		}
+		e.mu.Unlock()
+		return rotateErr
+	}
+	e.w = newW
+	e.mu.Unlock()
+	_ = syncDir(e.dir)
+	// Durably close the segment (flush+fsync) outside mu.
+	if err := oldW.close(); err != nil {
+		return err
+	}
 
-	entries := make([]flushEntry, 0, len(e.memtable))
-	for k, v := range e.memtable {
+	entries := make([]flushEntry, 0, len(imm.keys))
+	for _, k := range imm.keys {
+		v := imm.table[k]
 		kind := recPut
 		if v.deleted {
 			kind = recDelete
 		}
-		entries = append(entries, flushEntry{key: k, value: v.value, kind: recKind(kind), expiresAt: v.expiresAt})
+		entries = append(entries, flushEntry{key: k, value: v.value, kind: kind, expiresAt: v.expiresAt})
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
-
-	seq := e.nextSeq
-	e.nextSeq++
-	finalPath := sstableFileName(e.dir, seq)
+	sstSeq := seq // segment and table share the rotation sequence
+	finalPath := sstableFileName(e.dir, sstSeq)
 	tmpPath := finalPath + ".tmp"
 	st, err := buildSSTable(tmpPath, entries)
 	if err != nil {
-		return err
+		os.Remove(tmpPath)
+		return err // immutable + segment retained; reads still correct
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return err
 	}
-	if err := st.attach(finalPath, seq, 0); err != nil {
+	if err := syncDir(e.dir); err != nil {
+		return err
+	}
+	if err := st.attach(finalPath, sstSeq, 0); err != nil {
 		return err
 	}
 
-	if err := e.truncateWALLocked(); err != nil {
-		return err
+	e.mu.Lock()
+	// Install below any newer immutables, above older SSTables. Newer
+	// flushes cannot have installed meanwhile (flushMu), but newer
+	// memtable writes exist and correctly shadow this table.
+	for i, im := range e.immutables {
+		if im == imm {
+			e.immutables = append(e.immutables[:i], e.immutables[i+1:]...)
+			break
+		}
 	}
-
 	e.sstables = append([]*sstable{st}, e.sstables...)
-	e.memtable = make(map[string]entryValue)
-	e.memSize = 0
 	e.flushCount.Add(1)
+	needCompact := len(e.sstables) >= e.compactionThreshold
+	e.mu.Unlock()
 
-	if len(e.sstables) >= e.compactionThreshold {
-		return e.compactLocked()
+	// Segment now redundant: SSTable is durable (rename dir-fsynced).
+	if err := os.Remove(segPath); err == nil {
+		_ = syncDir(e.dir)
 	}
-	return nil
-}
-
-func (e *Engine) truncateWALLocked() error {
-	alwaysSync := e.w.alwaysSync
-	fsyncMode := e.w.fsyncMode
-	if err := e.w.close(); err != nil {
-		return err
+	if needCompact {
+		return e.compactRotatedLocked()
 	}
-	if err := os.Truncate(e.walPath, 0); err != nil {
-		return err
-	}
-	w, err := openWAL(e.walPath, alwaysSync, fsyncMode, e.commitInterval)
-	if err != nil {
-		return err
-	}
-	e.w = w
 	return nil
 }
 
 // pickCompactionRun chooses which tables to merge: the newest contiguous
 // run (size-tiered / "universal" style) whose members are each no larger
-// than everything newer than them combined. Merging like-sized tables
-// keeps write amplification logarithmic in data size, instead of
-// rewriting the whole dataset every few flushes.
+// than everything newer than them combined.
 func (e *Engine) pickCompactionRun() int {
 	n := len(e.sstables)
 	sum := e.sstables[0].size
@@ -878,28 +1196,33 @@ func (e *Engine) pickCompactionRun() int {
 	return j
 }
 
-// compactLocked merges a run of the newest SSTables (see
-// pickCompactionRun) into one new table, streaming records with
-// sequential reads, then retires the inputs only after the merged file is
-// durably in place. Tombstones and expired entries are dropped only when
-// the run reaches the oldest table on disk — otherwise they must survive
-// to keep shadowing older tables. A crash between the rename and the input
-// removals just leaves harmless, superseded extra files: the merged table
-// has a higher seq than everything it merged, so query results never
-// change.
-func (e *Engine) compactLocked() error {
+// compactRotatedLocked merges a run of SSTables WITHOUT mu held (inputs
+// are immutable and refcounted), then swaps the result in under mu.
+// Requires flushMu held, so no concurrent flush/compaction can change
+// the table list mid-merge; reads/writes proceed throughout.
+func (e *Engine) compactRotatedLocked() error {
+	e.mu.Lock()
 	if len(e.sstables) < 2 {
+		e.mu.Unlock()
 		return nil
 	}
 	j := e.pickCompactionRun()
-	inputs := e.sstables[:j]
+	inputs := append([]*sstable(nil), e.sstables[:j]...)
 	dropTombstones := j == len(e.sstables)
-
 	seq := e.nextSeq
 	e.nextSeq++
+	for _, st := range inputs {
+		st.ref()
+	}
+	e.mu.Unlock()
+	defer func() {
+		for _, st := range inputs {
+			st.unref()
+		}
+	}()
+
 	finalPath := sstableFileName(e.dir, seq)
 	tmpPath := finalPath + ".tmp"
-
 	merged, n, err := mergeSSTables(inputs, tmpPath, dropTombstones)
 	if err != nil {
 		os.Remove(tmpPath)
@@ -907,25 +1230,30 @@ func (e *Engine) compactLocked() error {
 	}
 	e.compactionCount.Add(1)
 
-	rest := e.sstables[j:]
-	if n == 0 {
-		for _, st := range inputs {
-			st.retire()
+	if n > 0 {
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			return err
 		}
-		e.sstables = append([]*sstable(nil), rest...)
-		return nil
+		if err := syncDir(e.dir); err != nil {
+			return err
+		}
+		if err := merged.attach(finalPath, seq, 1); err != nil {
+			return err
+		}
 	}
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		return err
+	e.mu.Lock()
+	// Inputs are still the newest j tables (flushMu excluded installs).
+	rest := append([]*sstable(nil), e.sstables[j:]...)
+	if n == 0 {
+		e.sstables = rest
+	} else {
+		e.sstables = append([]*sstable{merged}, rest...)
 	}
-	if err := merged.attach(finalPath, seq, 1); err != nil {
-		return err
-	}
+	e.mu.Unlock()
 	for _, st := range inputs {
-		st.retire()
+		st.retire() // removes file when refs drain; dir fsync in unref
 	}
-	e.sstables = append([]*sstable{merged}, rest...)
 	return nil
 }
 

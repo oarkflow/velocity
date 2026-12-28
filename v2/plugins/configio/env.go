@@ -126,6 +126,9 @@ func (p *Plugin) ExportEnv(ctx context.Context, prefix string) ([]byte, error) {
 // ExportEnv's UPPER_SNAKE_CASE conversion is one-directional by design,
 // since the interface documents Import as writing "prefix+KEY").
 func (p *Plugin) ImportEnv(ctx context.Context, prefix string, data []byte) (int, error) {
+	if len(data) > 16<<20 {
+		return 0, errTooManyKeys
+	}
 	lines := strings.Split(string(data), "\n")
 	imported := 0
 	for _, raw := range lines {
@@ -137,6 +140,9 @@ func (p *Plugin) ImportEnv(ctx context.Context, prefix string, data []byte) (int
 		key, value, ok := splitEnvLine(trimmed)
 		if !ok {
 			continue
+		}
+		if strings.Contains(key, "..") || strings.HasPrefix(key, "/") || imported >= 100000 {
+			return imported, errTooManyKeys
 		}
 		if err := p.kv.Put(ctx, prefix+key, []byte(value)); err != nil {
 			return imported, err

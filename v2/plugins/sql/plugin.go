@@ -1,24 +1,28 @@
-// Package sql implements Velocity v2's SQL plugin: it exposes api.SQLEngine
-// (Exec/Query/Begin) by parsing statements with the real, proven
-// github.com/oarkflow/sqlparser parser (the same one v1's pkg/sqldriver
-// used) and executing a basic CRUD+WHERE subset directly against an
-// api.KVService looked up from the kernel registry.
+// Package sql implements Velocity v2's SQL engine (v2.1.0): a
+// SQLite-leaning relational layer over any api.KVService, parsed with
+// github.com/oarkflow/sqlparser.
 //
-// This is an explicit architectural improvement over v1: v1's pkg/sqldriver
-// was a database/sql/driver implementation built directly atop the
-// monolithic root DB type. Here the SQL engine depends only on the
-// api.KVService interface, so it works against any KV implementation the
-// manifest wires it to, not one hardwired storage engine.
+// Semantics highlights (see api/sql.go for the full contract):
+//   - NULL three-valued logic everywhere, including JOIN ON and NOT IN
+//   - statement atomicity (validate-then-apply; batch or undo restore)
+//   - UNIQUE/CHECK/DEFAULT/FK/NOT NULL/type enforcement on every write
+//   - exact int64, DECIMAL (math/big), TIMESTAMP, BLOB, JSON, UUID types
+//   - declared indexes (CREATE INDEX / UNIQUE) + planner + EXPLAIN;
+//     auto-index-every-column is opt-in compat (WithAutoIndexes), and
+//     pre-2.1 tables migrate on first write/REINDEX
+//   - no global parse lock: per-statement parser checkout, plan and
+//     schema caches, prepared statements, streaming cursor
+//   - registries for scalar/aggregate/table functions, collations,
+//     virtual tables, index methods, hooks and authorizer
+//   - unsupported constructs fail loudly, never silently
 //
-// Table rows are stored as KV entries under:
+// Storage layout (per table):
 //
-//	sql/<table>/schema           JSON-encoded Schema (columns, primary key, auto-increment)
-//	sql/<table>/row/<pk>         JSON-encoded row (api.Row)
-//	sql/<table>/seq              auto-increment counter (via KVService.Incr)
-//
-// There is no secondary indexing in this first pass: non-primary-key WHERE
-// clauses are evaluated with a full table scan. That is a documented
-// performance limitation, not a correctness one.
+//	sql/<table>/schema                  JSON Schema (columns, PK, indexes, FKs, stats)
+//	sql/<table>/row/<pk>                JSON row
+//	sql/<table>/seq                     auto-increment counter
+//	sql/<table>/idx/<index>/<tuple>/<pk>        equality index entries
+//	sql/<table>/rangeidx/<index>/<enc>/<pk>     range index entries
 package sql
 
 import (
@@ -33,21 +37,26 @@ import (
 type Plugin struct {
 	kvDep string
 	eng   *Engine
+	opts  []Option
 }
 
 // NewPlugin returns a sql Plugin depending on the KVService plugin named
 // kvDep (defaults to "kv" for boot ordering; the service is always looked
 // up under the fixed registry name "kv" regardless of which concrete
 // plugin provided it).
-func NewPlugin(kvDep string) *Plugin {
+func NewPlugin(kvDep string, opts ...Option) *Plugin {
 	if kvDep == "" {
 		kvDep = "kv"
 	}
-	return &Plugin{kvDep: kvDep}
+	return &Plugin{kvDep: kvDep, opts: opts}
 }
 
+// Engine returns the plugin's engine after Init (nil before), so hosts
+// can register functions/virtual tables/hooks.
+func (p *Plugin) Engine() *Engine { return p.eng }
+
 func (p *Plugin) Name() string    { return "sql" }
-func (p *Plugin) Version() string { return "0.1.0" }
+func (p *Plugin) Version() string { return "2.1.0" }
 
 func (p *Plugin) Dependencies() []string { return []string{p.kvDep} }
 
@@ -63,7 +72,7 @@ func (p *Plugin) Init(_ context.Context, k api.Kernel) error {
 	if !ok {
 		return fmt.Errorf("sql: service %q registered under name %q is not an api.KVService (got %T)", p.kvDep, "kv", svc)
 	}
-	p.eng = NewEngine(kv)
+	p.eng = NewEngine(kv, p.opts...)
 
 	if tSvc, ok := k.Registry().Lookup("tracing"); ok {
 		if tr, ok := tSvc.(api.TracingService); ok {

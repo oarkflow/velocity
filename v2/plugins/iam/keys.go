@@ -23,3 +23,5 @@ func attachKey(subject, policyName string) []byte {
 func attachPrefix(subject string) string {
 	return fmt.Sprintf("iam/attach/%s/", subject)
 }
+
+const attachRootPrefix = "iam/attach/"

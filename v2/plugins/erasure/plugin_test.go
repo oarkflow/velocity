@@ -148,7 +148,7 @@ func TestShardStoreRoundTripAndHeal(t *testing.T) {
 	}
 
 	// Simulate bit rot on shard 0.
-	corrupt(t, mb, shardKey("obj-1", 0))
+	corrupt(t, mb, shardKey(ctx, "obj-1", 0))
 
 	ok, corruptIdx, err = p.VerifyShards(ctx, "obj-1")
 	if err != nil {
@@ -190,7 +190,7 @@ func TestBackgroundScanHealsWithoutExplicitCall(t *testing.T) {
 	if err := p.StoreShards(ctx, "obj-2", data); err != nil {
 		t.Fatalf("StoreShards: %v", err)
 	}
-	corrupt(t, mb, shardKey("obj-2", 1))
+	corrupt(t, mb, shardKey(ctx, "obj-2", 1))
 
 	if ok, _, err := p.VerifyShards(ctx, "obj-2"); err != nil || ok {
 		t.Fatalf("expected corruption present before scan loop runs, ok=%v err=%v", ok, err)

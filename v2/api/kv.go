@@ -92,3 +92,27 @@ type KVStreamScanner interface {
 	ScanStream(ctx context.Context, prefix string, fn func(key string, value []byte) (bool, error)) error
 	ScanKeysStream(ctx context.Context, prefix string, fn func(key string) (bool, error)) error
 }
+
+// KVBatchOp is one operation in a KVBatcher.Batch call.
+type KVBatchOp struct {
+	Delete bool
+	Key    string
+	Value  []byte
+	TTL    time.Duration
+}
+
+// KVBatcher is an OPTIONAL KVService capability: apply many puts/deletes as
+// one crash-atomic backend Batch (all-or-nothing across a crash when the
+// backend honors Batch atomicity, as storage-lsm/storage-mem do).
+type KVBatcher interface {
+	Batch(ctx context.Context, ops []KVBatchOp) error
+}
+
+// KVExpiryService is an OPTIONAL KVService capability: Redis-style
+// EXPIRE/TTL/PERSIST. TTL returns -2 for a missing key and -1 for a key
+// with no expiry (Redis conventions); Expire with ttl <= 0 is an error.
+type KVExpiryService interface {
+	Expire(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	TTL(ctx context.Context, key string) (time.Duration, error)
+	Persist(ctx context.Context, key string) (bool, error)
+}

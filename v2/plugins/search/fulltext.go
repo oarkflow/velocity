@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,6 +80,21 @@ type fullTextIndex struct {
 	// existed (and Index/Remove touch no cache state at all).
 	inMemory bool
 
+	// Tenant isolation: in-memory postings/phrase cache are partitioned
+	// per tenant. The embedded ftState is the no-tenant (global) state;
+	// tenant states live in states. KV keys were already tenant-scoped,
+	// but the caches were process-global, leaking doc keys across
+	// tenants.
+	*ftState
+	mu     sync.Mutex
+	states map[string]*ftState
+}
+
+// ftState is one tenant's in-memory index state.
+type ftState struct {
+	docLen   map[string]int
+	totalLen int64
+
 	// rwMu guards warmed/postings/pendingUpdates. Readers hold the READ
 	// lock for the entire span in which they iterate postings maps
 	// (emitCachedMatches, the phrase-only negative filter); writers
@@ -131,12 +147,54 @@ const (
 	phraseStreamThreshold = 64
 )
 
+func newFTState() *ftState {
+	return &ftState{
+		postings: make(map[string]map[string]int),
+		docLen:   make(map[string]int),
+	}
+}
+
 func newFullTextIndex(kv api.KVService, inMemory bool) *fullTextIndex {
 	return &fullTextIndex{
 		kv:       kv,
 		inMemory: inMemory,
-		postings: make(map[string]map[string]int),
+		ftState:  newFTState(),
+		states:   make(map[string]*ftState),
 	}
+}
+
+func (f *fullTextIndex) stateFor(ctx context.Context) *ftState {
+	tenant, ok := api.TenantFromContext(ctx)
+	if !ok || tenant == "" {
+		return f.ftState
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, ok := f.states[tenant]
+	if !ok {
+		st = newFTState()
+		f.states[tenant] = st
+	}
+	return st
+}
+
+// termsRecord is the stored per-doc term list + document length (for
+// BM25). Older records were a bare JSON array; decode accepts both.
+type termsRecord struct {
+	Terms []string `json:"terms"`
+	Len   int      `json:"len"`
+}
+
+func decodeTerms(data []byte) (termsRecord, error) {
+	var rec termsRecord
+	if err := json.Unmarshal(data, &rec); err == nil && rec.Terms != nil {
+		return rec, nil
+	}
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err != nil {
+		return rec, err
+	}
+	return termsRecord{Terms: arr, Len: len(arr)}, nil
 }
 
 const (
@@ -150,16 +208,16 @@ func (f *fullTextIndex) Index(ctx context.Context, key string, fields map[string
 	if key == "" {
 		return fmt.Errorf("search: index key must not be empty")
 	}
-
-	// Remove any prior indexing for this key first so re-indexing doesn't
-	// leave stale postings behind.
-	if err := f.Remove(ctx, key); err != nil {
-		return err
+	// Deterministic field order (phrase matching must not depend on map
+	// iteration order).
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		names = append(names, name)
 	}
-
+	sort.Strings(names)
 	var textParts []string
-	for _, v := range fields {
-		textParts = append(textParts, normalizeValue(v))
+	for _, name := range names {
+		textParts = append(textParts, normalizeValue(fields[name]))
 	}
 	fullText := strings.Join(textParts, " ")
 	lowerText := strings.ToLower(fullText)
@@ -168,45 +226,80 @@ func (f *fullTextIndex) Index(ctx context.Context, key string, fields map[string
 	if err != nil {
 		return fmt.Errorf("search: encode fields for %q: %w", key, err)
 	}
-	if err := f.kv.Put(ctx, ftDocPfx+key, docData); err != nil {
-		return err
-	}
-	if err := f.kv.Put(ctx, ftTextPfx+key, []byte(lowerText)); err != nil {
-		return err
-	}
-
 	terms := tokenize(lowerText)
 	freq := make(map[string]int, len(terms))
 	for _, t := range terms {
 		freq[t]++
 	}
-
 	termList := make([]string, 0, len(freq))
-	postUpdates := make([]ftPosting, 0, len(freq)) // batched cache update, applied after every KV Put succeeds
-	for term, count := range freq {
+	for term := range freq {
 		termList = append(termList, term)
-		if err := f.kv.Put(ctx, ftIdxPfx+term+"/"+key, []byte(strconv.Itoa(count))); err != nil {
-			return err
-		}
-		postUpdates = append(postUpdates, ftPosting{term: term, key: key, tf: count})
 	}
-	termData, err := json.Marshal(termList)
+	sort.Strings(termList)
+	termData, err := json.Marshal(termsRecord{Terms: termList, Len: len(terms)})
 	if err != nil {
 		return err
 	}
-	if err := f.kv.Put(ctx, ftTermsPfx+key, termData); err != nil {
+
+	// Old terms, for removing stale postings in the same atomic batch.
+	var oldTerms []string
+	if data, found, err := f.kv.Get(ctx, ftTermsPfx+key); err != nil {
 		return err
+	} else if found {
+		rec, err := decodeTerms(data)
+		if err != nil {
+			return fmt.Errorf("search: corrupt terms record for %q: %w", key, err)
+		}
+		oldTerms = rec.Terms
 	}
-	f.cacheAdd(postUpdates)
+
+	postUpdates := make([]ftPosting, 0, len(freq))
+	ops := []api.KVBatchOp{
+		{Key: ftDocPfx + key, Value: docData},
+		{Key: ftTextPfx + key, Value: []byte(lowerText)},
+		{Key: ftTermsPfx + key, Value: termData},
+	}
+	for _, term := range oldTerms {
+		if _, still := freq[term]; !still {
+			ops = append(ops, api.KVBatchOp{Delete: true, Key: ftIdxPfx + term + "/" + key})
+		}
+	}
+	for _, term := range termList {
+		ops = append(ops, api.KVBatchOp{Key: ftIdxPfx + term + "/" + key, Value: []byte(strconv.Itoa(freq[term]))})
+		postUpdates = append(postUpdates, ftPosting{term: term, key: key, tf: freq[term], docLen: len(terms)})
+	}
+	// One crash-atomic batch when the KV service supports it (103 puts
+	// for a 100-term doc becomes one Batch); sequential fallback else.
+	if batcher, ok := f.kv.(api.KVBatcher); ok {
+		if err := batcher.Batch(ctx, ops); err != nil {
+			return err
+		}
+	} else {
+		for _, op := range ops {
+			var err error
+			if op.Delete {
+				err = f.kv.Delete(ctx, op.Key)
+			} else {
+				err = f.kv.Put(ctx, op.Key, op.Value)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	st := f.stateFor(ctx)
+	st.cacheRemoveTerms(f, oldTerms, key)
+	st.cacheAdd(f, postUpdates)
 	return nil
 }
 
 // ftPosting is one (term, docKey, termFrequency) triple, the in-memory
 // representation of one postings storage key.
 type ftPosting struct {
-	term string
-	key  string
-	tf   int
+	term   string
+	key    string
+	tf     int
+	docLen int
 }
 
 // cacheAdd applies Index's posting writes to the in-memory postings,
@@ -223,35 +316,42 @@ type ftPosting struct {
 // itself or replayed from the queue right after it. Both repeating or
 // missing the write is impossible because the queue is drained under the
 // same lock warmup holds.
-func (f *fullTextIndex) cacheAdd(updates []ftPosting) {
+func (st *ftState) cacheAdd(f *fullTextIndex, updates []ftPosting) {
 	if !f.inMemory {
 		return
 	}
-	if !f.warmedNow() {
-		f.rwMu.Lock()
-		if f.warmed {
-			f.applyAddLocked(updates)
+	if !st.warmedNow() {
+		st.rwMu.Lock()
+		if st.warmed {
+			st.applyAddLocked(updates)
 		} else {
-			f.pendingUpdates = append(f.pendingUpdates, updates...)
+			st.pendingUpdates = append(st.pendingUpdates, updates...)
 		}
-		f.rwMu.Unlock()
+		st.rwMu.Unlock()
 		return
 	}
-	f.rwMu.Lock()
-	f.applyAddLocked(updates)
-	f.rwMu.Unlock()
+	st.rwMu.Lock()
+	st.applyAddLocked(updates)
+	st.rwMu.Unlock()
 }
 
-func (f *fullTextIndex) applyAddLocked(updates []ftPosting) {
+func (st *ftState) applyAddLocked(updates []ftPosting) {
 	// Any applied mutation can change a document's text membership, so
 	// cached phrase results are dropped wholesale (see invalidatePhrases
 	// for why this is always-correct rather than just usually).
-	f.invalidatePhrases()
+	st.invalidatePhrases()
 	for _, u := range updates {
-		m := f.postings[u.term]
+		if u.docLen > 0 {
+			if old, ok := st.docLen[u.key]; ok {
+				st.totalLen -= int64(old)
+			}
+			st.docLen[u.key] = u.docLen
+			st.totalLen += int64(u.docLen)
+		}
+		m := st.postings[u.term]
 		if m == nil {
 			m = make(map[string]int)
-			f.postings[u.term] = m
+			st.postings[u.term] = m
 		}
 		m[u.key] = u.tf
 	}
@@ -261,17 +361,17 @@ func (f *fullTextIndex) applyAddLocked(updates []ftPosting) {
 // A false negative (warmup completes between this and the caller's write
 // lock) is harmless: the update is then applied to the warm cache, which
 // is exactly what its post-warmup semantics require.
-func (f *fullTextIndex) warmedNow() bool {
-	f.rwMu.RLock()
-	defer f.rwMu.RUnlock()
-	return f.warmed
+func (st *ftState) warmedNow() bool {
+	st.rwMu.RLock()
+	defer st.rwMu.RUnlock()
+	return st.warmed
 }
 
 // cacheRemove applies Remove's posting deletions in place (race-safety
 // argument identical to cacheAdd's). A term whose last posting is deleted
 // is removed from the map entirely — absence means "no documents contain
 // this term".
-func (f *fullTextIndex) cacheRemove(terms []string, key string) {
+func (st *ftState) cacheRemoveTerms(f *fullTextIndex, terms []string, key string) {
 	if !f.inMemory || len(terms) == 0 {
 		return
 	}
@@ -283,19 +383,19 @@ func (f *fullTextIndex) cacheRemove(terms []string, key string) {
 	for _, term := range terms {
 		pending = append(pending, ftPosting{term: term, key: key})
 	}
-	if !f.warmedNow() {
-		f.rwMu.Lock()
-		if f.warmed {
-			f.applyRemoveLocked(pending)
+	if !st.warmedNow() {
+		st.rwMu.Lock()
+		if st.warmed {
+			st.applyRemoveLocked(pending)
 		} else {
-			f.pendingUpdates = append(f.pendingUpdates, pending...) // tf unused for removals
+			st.pendingUpdates = append(st.pendingUpdates, pending...) // tf unused for removals
 		}
-		f.rwMu.Unlock()
+		st.rwMu.Unlock()
 		return
 	}
-	f.rwMu.Lock()
-	f.applyRemoveLocked(pending)
-	f.rwMu.Unlock()
+	st.rwMu.Lock()
+	st.applyRemoveLocked(pending)
+	st.rwMu.Unlock()
 }
 
 // applyRemoveLocked drops postings in place (readers are excluded by the
@@ -305,16 +405,29 @@ func (f *fullTextIndex) cacheRemove(terms []string, key string) {
 // invalidation also covers the re-index case where the SAME doc's text
 // changed — so remove invalidates too, keeping the rule one sentence:
 // "any applied mutation wipes phrase results".
-func (f *fullTextIndex) applyRemoveLocked(updates []ftPosting) {
-	f.invalidatePhrases()
+func (st *ftState) applyRemoveLocked(updates []ftPosting) {
+	st.invalidatePhrases()
 	for _, u := range updates {
-		m := f.postings[u.term]
+		if old, ok := st.docLen[u.key]; ok {
+			st.totalLen -= int64(old)
+			delete(st.docLen, u.key)
+		}
+	}
+	for _, u := range updates {
+		if u.docLen > 0 {
+			if old, ok := st.docLen[u.key]; ok {
+				st.totalLen -= int64(old)
+			}
+			st.docLen[u.key] = u.docLen
+			st.totalLen += int64(u.docLen)
+		}
+		m := st.postings[u.term]
 		if _, present := m[u.key]; !present {
 			continue
 		}
 		delete(m, u.key)
 		if len(m) == 0 {
-			delete(f.postings, u.term)
+			delete(st.postings, u.term)
 		}
 	}
 }
@@ -322,12 +435,12 @@ func (f *fullTextIndex) applyRemoveLocked(updates []ftPosting) {
 // applyPendingLocked replays pre-warmup queued updates; called by
 // ensureWarmed while it holds the write lock, after its rebuild. tf == 0
 // marks a removal queued by cacheRemove; tf > 0 an Index posting.
-func (f *fullTextIndex) applyPendingLocked() {
+func (st *ftState) applyPendingLocked() {
 	// Replayed pre-warmup Index/Remove batches are real mutations of the
 	// text layer — same invalidation rule as applyAddLocked above.
-	f.invalidatePhrases()
-	for _, u := range f.pendingUpdates {
-		m := f.postings[u.term]
+	st.invalidatePhrases()
+	for _, u := range st.pendingUpdates {
+		m := st.postings[u.term]
 		present := m != nil
 		if present {
 			_, present = m[u.key]
@@ -338,38 +451,60 @@ func (f *fullTextIndex) applyPendingLocked() {
 		case u.tf > 0 && !present:
 			if m == nil {
 				m = make(map[string]int)
-				f.postings[u.term] = m
+				st.postings[u.term] = m
 			}
 			m[u.key] = u.tf
 		default: // tf == 0: removal — only meaningful for rebuilt postings
 			if present {
 				delete(m, u.key)
 				if len(m) == 0 {
-					delete(f.postings, u.term)
+					delete(st.postings, u.term)
 				}
 			}
 		}
 	}
-	f.pendingUpdates = nil
+	st.pendingUpdates = nil
 }
 
 func (f *fullTextIndex) Remove(ctx context.Context, key string) error {
+	if key == "" {
+		return fmt.Errorf("search: index key must not be empty")
+	}
 	var terms []string
 	termData, found, err := f.kv.Get(ctx, ftTermsPfx+key)
 	if err != nil {
 		return err
 	}
 	if found {
-		if err := json.Unmarshal(termData, &terms); err == nil {
-			for _, term := range terms {
-				_ = f.kv.Delete(ctx, ftIdxPfx+term+"/"+key)
+		rec, err := decodeTerms(termData)
+		if err != nil {
+			return fmt.Errorf("search: corrupt terms record for %q: %w", key, err)
+		}
+		terms = rec.Terms
+	}
+	ops := make([]api.KVBatchOp, 0, len(terms)+3)
+	for _, term := range terms {
+		ops = append(ops, api.KVBatchOp{Delete: true, Key: ftIdxPfx + term + "/" + key})
+	}
+	ops = append(ops,
+		api.KVBatchOp{Delete: true, Key: ftTermsPfx + key},
+		api.KVBatchOp{Delete: true, Key: ftDocPfx + key},
+		api.KVBatchOp{Delete: true, Key: ftTextPfx + key},
+	)
+	// Errors propagate: a failed Remove must not report success while
+	// postings remain (cache/KV divergence, resurrection after restart).
+	if batcher, ok := f.kv.(api.KVBatcher); ok {
+		if err := batcher.Batch(ctx, ops); err != nil {
+			return err
+		}
+	} else {
+		for _, op := range ops {
+			if err := f.kv.Delete(ctx, op.Key); err != nil {
+				return err
 			}
 		}
 	}
-	_ = f.kv.Delete(ctx, ftTermsPfx+key)
-	_ = f.kv.Delete(ctx, ftDocPfx+key)
-	_ = f.kv.Delete(ctx, ftTextPfx+key)
-	f.cacheRemove(terms, key)
+	f.stateFor(ctx).cacheRemoveTerms(f, terms, key)
 	return nil
 }
 
@@ -381,9 +516,10 @@ func (f *fullTextIndex) Remove(ctx context.Context, key string) error {
 // applied in lock-step by cacheAdd/cacheRemove, so the map is always
 // a complete snapshot-plus-updates.
 func (f *fullTextIndex) ensureWarmed(ctx context.Context) error {
-	f.rwMu.Lock()
-	defer f.rwMu.Unlock()
-	if f.warmed {
+	st := f.stateFor(ctx)
+	st.rwMu.Lock()
+	defer st.rwMu.Unlock()
+	if st.warmed {
 		return nil
 	}
 	warm := make(map[string]map[string]int)
@@ -439,19 +575,27 @@ func (f *fullTextIndex) ensureWarmed(ctx context.Context) error {
 			cursor = next
 		}
 	}
-	f.postings = warm
+	st.postings = warm
+	st.docLen = make(map[string]int)
+	st.totalLen = 0
+	for _, docs := range warm {
+		for doc, tf := range docs {
+			st.docLen[doc] += tf
+			st.totalLen += int64(tf)
+		}
+	}
 	// Replay Index/Remove batches that completed before (or during) the
 	// warmup scan, then flush the queue — still under the write lock.
 	// After this, warmed makes cacheAdd/cacheRemove mutate in place, so
 	// the postings map stays complete.
-	f.applyPendingLocked()
-	f.warmed = true
+	st.applyPendingLocked()
+	st.warmed = true
 	return nil
 }
 
 func (f *fullTextIndex) Query(ctx context.Context, q string, limit int) ([]api.SearchHit, error) {
 	plan := parseFullTextPlan(q)
-	if len(plan.terms) == 0 && len(plan.phrases) == 0 {
+	if len(plan.terms()) == 0 && len(plan.phrases) == 0 {
 		return nil, nil
 	}
 
@@ -470,23 +614,24 @@ func (f *fullTextIndex) Query(ctx context.Context, q string, limit int) ([]api.S
 		// ever exists. Exact same results as the map+phrases route below:
 		// the heap's ordering rule IS finalizeHits's ordering rule.
 		h := ftHitHeap{limit: limit}
-		f.rwMu.RLock()
-		f.emitCachedMatches(plan, func(doc string, score float64) {
+		st := f.stateFor(ctx)
+		st.rwMu.RLock()
+		st.emitCachedMatches(plan, func(doc string, score float64) {
 			h.consider(api.SearchHit{Key: doc, Score: score})
 		})
-		f.rwMu.RUnlock()
+		st.rwMu.RUnlock()
 		return h.sorted(), nil
 	}
 
 	keys := make(map[string]float64)
-	if len(plan.terms) > 0 {
+	if len(plan.terms()) > 0 {
 		// Required-term intersection + negative exclusion, purely from the
 		// in-RAM postings (no KV access): walk the smallest term's posting
 		// list and membership-test the rest — output is at most one row
 		// per posting in the smallest list, never the whole corpus's score
 		// map. Runs under the read lock because it iterates maps the
 		// writers mutate in place (see cacheAdd/cacheRemove).
-		keys = f.intersectCached(plan)
+		keys = f.stateFor(ctx).intersectCached(plan)
 	} else {
 		// Phrase-only query: seed from every indexed document (score 0)
 		// exactly like the scan path's phrase seeding, then apply negative
@@ -499,13 +644,14 @@ func (f *fullTextIndex) Query(ctx context.Context, q string, limit int) ([]api.S
 		for _, key := range all {
 			out[key] = 0
 		}
-		f.rwMu.RLock()
+		st := f.stateFor(ctx)
+		st.rwMu.RLock()
 		for _, neg := range plan.negative {
-			for k := range f.postings[neg] {
+			for k := range st.postings[neg] {
 				delete(out, k)
 			}
 		}
-		f.rwMu.RUnlock()
+		st.rwMu.RUnlock()
 		keys = out
 	}
 
@@ -528,60 +674,94 @@ func (f *fullTextIndex) Query(ctx context.Context, q string, limit int) ([]api.S
 // instead of seeding a score map with the whole first term's list and
 // deleting non-matches, we walk the SMALLEST list and require membership
 // in every other list.
-func (f *fullTextIndex) emitCachedMatches(plan fullTextPlan, emit func(doc string, score float64)) {
-	if !f.warmed {
+// bm25Score is the standard BM25 term score (k1=1.2, b=0.75) with the
+// Lucene-style idf. n = corpus docs, df = docs containing the term.
+func bm25Score(tf, df, n, docLen int, avgDocLen float64) float64 {
+	if n <= 0 || df <= 0 {
+		return float64(tf)
+	}
+	idf := math.Log(1 + (float64(n-df)+0.5)/(float64(df)+0.5))
+	if avgDocLen <= 0 {
+		avgDocLen = 1
+	}
+	dl := float64(docLen)
+	if dl <= 0 {
+		dl = avgDocLen
+	}
+	const k1, b = 1.2, 0.75
+	tff := float64(tf)
+	return idf * (tff * (k1 + 1)) / (tff + k1*(1-b+b*dl/avgDocLen))
+}
+
+func (st *ftState) emitCachedMatches(plan fullTextPlan, emit func(doc string, score float64)) {
+	if !st.warmed {
 		return
 	}
-	// Pick the smallest required term's posting list; emit nothing at all
-	// if any required term has no postings.
-	minTerm := ""
-	minSize := 0
-	for _, term := range plan.terms {
-		n := len(f.postings[term])
-		if n == 0 {
-			return // required term has no matches at all
-		}
-		if minTerm == "" || n < minSize {
-			minTerm, minSize = term, n
-		}
+	n := len(st.docLen)
+	avgDocLen := float64(0)
+	if n > 0 {
+		avgDocLen = float64(st.totalLen) / float64(n)
 	}
-	first := f.postings[minTerm]
-	for doc, tf := range first {
-		score := float64(tf)
-		match := true
-		for _, term := range plan.terms {
-			if term == minTerm {
-				continue
-			}
-			other, present := f.postings[term][doc]
-			if !present {
-				match = false
-				break
-			}
-			score += float64(other)
-		}
-		if !match {
+	// OR of AND-groups: a doc matching several groups sums their scores.
+	matched := make(map[string]float64)
+	for _, group := range plan.groups {
+		if len(group) == 0 {
 			continue
 		}
+		minTerm := ""
+		minSize := 0
+		empty := false
+		for _, term := range group {
+			sz := len(st.postings[term])
+			if sz == 0 {
+				empty = true
+				break
+			}
+			if minTerm == "" || sz < minSize {
+				minTerm, minSize = term, sz
+			}
+		}
+		if empty {
+			continue
+		}
+		for doc, tf := range st.postings[minTerm] {
+			score := bm25Score(tf, len(st.postings[minTerm]), n, st.docLen[doc], avgDocLen)
+			ok := true
+			for _, term := range group {
+				if term == minTerm {
+					continue
+				}
+				other, present := st.postings[term][doc]
+				if !present {
+					ok = false
+					break
+				}
+				score += bm25Score(other, len(st.postings[term]), n, st.docLen[doc], avgDocLen)
+			}
+			if ok {
+				matched[doc] += score
+			}
+		}
+	}
+	for doc, score := range matched {
 		excluded := false
 		for _, neg := range plan.negative {
-			if _, present := f.postings[neg][doc]; present {
+			if _, present := st.postings[neg][doc]; present {
 				excluded = true
 				break
 			}
 		}
-		if excluded {
-			continue
+		if !excluded {
+			emit(doc, score)
 		}
-		emit(doc, score)
 	}
 }
 
-func (f *fullTextIndex) intersectCached(plan fullTextPlan) map[string]float64 {
+func (st *ftState) intersectCached(plan fullTextPlan) map[string]float64 {
 	out := make(map[string]float64)
-	f.rwMu.RLock()
-	f.emitCachedMatches(plan, func(doc string, score float64) { out[doc] = score })
-	f.rwMu.RUnlock()
+	st.rwMu.RLock()
+	st.emitCachedMatches(plan, func(doc string, score float64) { out[doc] = score })
+	st.rwMu.RUnlock()
 	return out
 }
 
@@ -607,7 +787,7 @@ func (f *fullTextIndex) applyPhrases(ctx context.Context, plan fullTextPlan, key
 			break
 		}
 		if f.inMemory {
-			if docs, ok := f.phraseHit(phrase); ok {
+			if docs, ok := f.stateFor(ctx).phraseHit(phrase); ok {
 				keys = phraseIntersect(keys, docs)
 				continue
 			}
@@ -635,7 +815,7 @@ func (f *fullTextIndex) applyPhrases(ctx context.Context, plan fullTextPlan, key
 			matched = m
 		}
 		if f.inMemory && len(matched) <= maxPhraseCachedDocs {
-			f.phrasePut(phrase, matched)
+			f.stateFor(ctx).phrasePut(phrase, matched)
 		}
 		keys = matched
 	}
@@ -695,10 +875,10 @@ func phraseIntersect(keys map[string]float64, docs map[string]struct{}) map[stri
 // phraseHit reads the phrase-result cache. Entries are immutable once
 // stored (phrasePut replaces wholesale, never mutates in place), so the
 // returned map is safe for concurrent readers.
-func (f *fullTextIndex) phraseHit(phrase string) (map[string]struct{}, bool) {
-	f.phraseMu.Lock()
-	defer f.phraseMu.Unlock()
-	docs, ok := f.phraseCache[phrase]
+func (st *ftState) phraseHit(phrase string) (map[string]struct{}, bool) {
+	st.phraseMu.Lock()
+	defer st.phraseMu.Unlock()
+	docs, ok := st.phraseCache[phrase]
 	return docs, ok
 }
 
@@ -707,24 +887,24 @@ func (f *fullTextIndex) phraseHit(phrase string) (map[string]struct{}, bool) {
 // no postings lock; the wipe-invalidation may have raced in the
 // meantime, which is irrelevant — a NEWER result overwrites or the entry
 // stays only until the next invalidation.
-func (f *fullTextIndex) phrasePut(phrase string, matched map[string]float64) {
+func (st *ftState) phrasePut(phrase string, matched map[string]float64) {
 	docs := make(map[string]struct{}, len(matched))
 	for k := range matched {
 		docs[k] = struct{}{}
 	}
-	f.phraseMu.Lock()
-	defer f.phraseMu.Unlock()
-	if f.phraseCache == nil {
-		f.phraseCache = make(map[string]map[string]struct{}, maxPhraseCacheEntries)
+	st.phraseMu.Lock()
+	defer st.phraseMu.Unlock()
+	if st.phraseCache == nil {
+		st.phraseCache = make(map[string]map[string]struct{}, maxPhraseCacheEntries)
 	}
-	if _, exists := f.phraseCache[phrase]; !exists {
-		f.phraseOrder = append(f.phraseOrder, phrase)
+	if _, exists := st.phraseCache[phrase]; !exists {
+		st.phraseOrder = append(st.phraseOrder, phrase)
 	}
-	f.phraseCache[phrase] = docs
-	for len(f.phraseOrder) > maxPhraseCacheEntries {
-		evict := f.phraseOrder[0]
-		f.phraseOrder = f.phraseOrder[1:]
-		delete(f.phraseCache, evict)
+	st.phraseCache[phrase] = docs
+	for len(st.phraseOrder) > maxPhraseCacheEntries {
+		evict := st.phraseOrder[0]
+		st.phraseOrder = st.phraseOrder[1:]
+		delete(st.phraseCache, evict)
 	}
 }
 
@@ -738,11 +918,11 @@ func (f *fullTextIndex) phrasePut(phrase string, matched map[string]float64) {
 // and a coarse wipe can only cost hits, never correctness — a phrase
 // either re-matches fresh on the next query or stops being served from
 // the cache until it is, which is precisely the invalidation semantic.
-func (f *fullTextIndex) invalidatePhrases() {
-	f.phraseMu.Lock()
-	defer f.phraseMu.Unlock()
-	f.phraseCache = nil
-	f.phraseOrder = nil
+func (st *ftState) invalidatePhrases() {
+	st.phraseMu.Lock()
+	defer st.phraseMu.Unlock()
+	st.phraseCache = nil
+	st.phraseOrder = nil
 }
 
 // finalizeHits turns a scored key set into the sorted, possibly truncated
@@ -861,58 +1041,63 @@ func (h *ftHitHeap) sorted() []api.SearchHit {
 // intersection, per-key text fetch for phrases. Chosen (only) when the
 // in-memory index is disabled via manifest config.
 func (f *fullTextIndex) queryFromKV(ctx context.Context, plan fullTextPlan, limit int) ([]api.SearchHit, error) {
-	// AND semantics: a candidate set per required term, intersected.
-	var candidateSets []map[string]int // term -> per-key frequency
-	for _, term := range plan.terms {
-		postings, err := f.postingsForTerm(ctx, term)
-		if err != nil {
-			return nil, err
-		}
-		if len(postings) == 0 {
-			return nil, nil // a required term has no matches at all
-		}
-		candidateSets = append(candidateSets, postings)
+	docKeys, err := f.allDocKeys(ctx)
+	if err != nil {
+		return nil, err
 	}
-
-	var keys map[string]float64
-	if len(candidateSets) == 0 {
-		keys = make(map[string]float64)
-	} else {
-		keys = make(map[string]float64, len(candidateSets[0]))
-		for k, freq := range candidateSets[0] {
-			keys[k] = float64(freq)
-		}
-		for _, set := range candidateSets[1:] {
-			for k := range keys {
-				freq, ok := set[k]
-				if !ok {
-					delete(keys, k)
-					continue
-				}
-				keys[k] += float64(freq)
+	n := len(docKeys)
+	docLen := make(map[string]int, n)
+	var totalLen int64
+	for _, dk := range docKeys {
+		if data, found, err := f.kv.Get(ctx, ftTermsPfx+dk); err == nil && found {
+			if rec, err := decodeTerms(data); err == nil {
+				docLen[dk] = rec.Len
+				totalLen += int64(rec.Len)
 			}
 		}
 	}
-
-	// Phrase filtering: require the lowercased concatenated text to
-	// contain each phrase as a substring.
-	for _, phrase := range plan.phrases {
-		if len(keys) == 0 && len(candidateSets) > 0 {
-			break
+	avgDocLen := float64(0)
+	if n > 0 {
+		avgDocLen = float64(totalLen) / float64(n)
+	}
+	keys := make(map[string]float64)
+	if len(plan.groups) == 0 && len(plan.phrases) > 0 {
+		for _, dk := range docKeys {
+			keys[dk] = 0
 		}
-		matched := make(map[string]float64)
-		if len(candidateSets) == 0 && len(keys) == 0 {
-			// No term candidates yet: seed from a phrase-only query by
-			// scanning every indexed document's text. This is O(n) but
-			// phrase-only queries are expected to be rare/small-scale.
-			all, err := f.allDocKeys(ctx)
+	}
+	for _, group := range plan.groups {
+		var groupKeys map[string]float64
+		for _, term := range group {
+			postings, err := f.postingsForTerm(ctx, term)
 			if err != nil {
 				return nil, err
 			}
-			for _, key := range all {
-				keys[key] = 0
+			if groupKeys == nil {
+				groupKeys = make(map[string]float64, len(postings))
+				for doc, tf := range postings {
+					groupKeys[doc] = bm25Score(tf, len(postings), n, docLen[doc], avgDocLen)
+				}
+				continue
+			}
+			for doc := range groupKeys {
+				tf, present := postings[doc]
+				if !present {
+					delete(groupKeys, doc)
+				} else {
+					groupKeys[doc] += bm25Score(tf, len(postings), n, docLen[doc], avgDocLen)
+				}
+			}
+			if len(groupKeys) == 0 {
+				break
 			}
 		}
+		for doc, score := range groupKeys {
+			keys[doc] += score
+		}
+	}
+	for _, phrase := range plan.phrases {
+		matched := make(map[string]float64)
 		for key := range keys {
 			text, found, err := f.kv.Get(ctx, ftTextPfx+key)
 			if err != nil {
@@ -924,18 +1109,13 @@ func (f *fullTextIndex) queryFromKV(ctx context.Context, plan fullTextPlan, limi
 		}
 		keys = matched
 	}
-
-	// Negative-term exclusion.
 	for _, neg := range plan.negative {
-		if len(keys) == 0 {
-			break
-		}
 		postings, err := f.postingsForTerm(ctx, neg)
 		if err != nil {
 			return nil, err
 		}
-		for k := range postings {
-			delete(keys, k)
+		for doc := range postings {
+			delete(keys, doc)
 		}
 	}
 	return finalizeHits(keys, limit), nil
@@ -987,9 +1167,24 @@ func (f *fullTextIndex) allDocKeys(ctx context.Context) ([]string, error) {
 // --- query parsing, ported in simplified form from v1's search_index.go ---
 
 type fullTextPlan struct {
-	terms    []string
+	// groups is an OR of AND-groups: "a b OR c" -> [[a b] [c]].
+	groups   [][]string
 	phrases  []string
 	negative []string
+}
+
+func (p fullTextPlan) terms() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, g := range p.groups {
+		for _, t := range g {
+			if !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	return out
 }
 
 func parseFullTextPlan(q string) fullTextPlan {
@@ -998,16 +1193,27 @@ func parseFullTextPlan(q string) fullTextPlan {
 	if text == "" {
 		return plan
 	}
-
+	current := []string{}
+	flush := func() {
+		if len(current) > 0 {
+			plan.groups = append(plan.groups, dedupeStrings(current))
+			current = []string{}
+		}
+	}
 	tokens := splitFullTextQuery(text)
 	negateNext := false
 	for _, token := range tokens {
-		token = strings.TrimSpace(token)
 		if token == "" {
 			continue
 		}
 		upper := strings.ToUpper(token)
-		if upper == "AND" || upper == "OR" {
+		if upper == "OR" {
+			flush()
+			negateNext = false
+			continue
+		}
+		if upper == "AND" {
+			negateNext = false
 			continue
 		}
 		if upper == "NOT" {
@@ -1018,7 +1224,7 @@ func parseFullTextPlan(q string) fullTextPlan {
 		negateNext = false
 		if strings.HasPrefix(token, "-") && len(token) > 1 {
 			negative = true
-			token = strings.TrimPrefix(token, "-")
+			token = token[1:]
 		}
 		quoted := strings.HasPrefix(token, "\"") && strings.HasSuffix(token, "\"") && len(token) >= 2
 		if quoted {
@@ -1028,20 +1234,20 @@ func parseFullTextPlan(q string) fullTextPlan {
 			}
 			if negative {
 				plan.negative = append(plan.negative, tokenize(phrase)...)
-				continue
+			} else {
+				plan.phrases = append(plan.phrases, phrase)
 			}
-			plan.phrases = append(plan.phrases, phrase)
 			continue
 		}
 		for _, term := range tokenize(strings.ToLower(token)) {
 			if negative {
 				plan.negative = append(plan.negative, term)
 			} else {
-				plan.terms = append(plan.terms, term)
+				current = append(current, term)
 			}
 		}
 	}
-	plan.terms = dedupeStrings(plan.terms)
+	flush()
 	plan.phrases = dedupeStrings(plan.phrases)
 	plan.negative = dedupeStrings(plan.negative)
 	return plan

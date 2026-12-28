@@ -34,4 +34,5 @@ type BreakGlassGrant struct {
 type BreakGlassService interface {
 	BreakGlassGrant(ctx context.Context, req BreakGlassRequest, approver Principal) (BreakGlassGrant, error)
 	BreakGlassRevoke(ctx context.Context, grantID string) error
+	BreakGlassCheck(ctx context.Context, grantID, requestor, resource string) (bool, error)
 }

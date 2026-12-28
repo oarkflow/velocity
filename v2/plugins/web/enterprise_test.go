@@ -229,6 +229,9 @@ func (f *fakeBreakGlass) BreakGlassGrant(ctx context.Context, req api.BreakGlass
 	return api.BreakGlassGrant{ID: "grant-1", ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 func (f *fakeBreakGlass) BreakGlassRevoke(ctx context.Context, grantID string) error { return nil }
+func (f *fakeBreakGlass) BreakGlassCheck(ctx context.Context, grantID, requestor, resource string) (bool, error) {
+	return true, nil
+}
 
 type fakeGraph struct {
 	entities  []string
@@ -337,13 +340,13 @@ func TestSTSAssumeRole_DirectSucceedsAndNotConfiguredIs501(t *testing.T) {
 
 	// wire a real, minimal auth-sts plugin
 	sts := authsts.New()
-	k := &fakeKernel{reg: newFakeRegistry(), cfg: &fakeConfig{data: map[string]any{}}, log: noopLogger{t: t}}
+	k := &fakeKernel{reg: newFakeRegistry(), cfg: &fakeConfig{data: map[string]any{"trusted_role_arns": []any{"arn:test:role"}}}, log: noopLogger{t: t}}
 	if err := sts.Init(context.Background(), k); err != nil {
 		t.Fatalf("sts Init: %v", err)
 	}
 	p.sts = sts
 
-	req := authsts.AssumeRoleRequest{RoleARN: "arn:test:role", RoleSessionName: "session1", UserID: "alice"}
+	req := authsts.AssumeRoleRequest{RoleARN: "arn:test:role", RoleSessionName: "session1", UserID: "test-user"}
 	rec = doRequest(t, p, "POST", "/api/auth/sts/assume-role", req, "good-token")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())

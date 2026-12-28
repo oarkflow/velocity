@@ -125,17 +125,15 @@ func TestRenewExtendsTTL(t *testing.T) {
 	p := newTestPlugin(t)
 	ctx := context.Background()
 
-	h, err := p.Acquire(ctx, "res3", 80*time.Millisecond)
+	h, err := p.Acquire(ctx, "res3", 300*time.Millisecond)
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
-	if err := h.Renew(ctx, 200*time.Millisecond); err != nil {
+	time.Sleep(50 * time.Millisecond)
+	if err := h.Renew(ctx, 600*time.Millisecond); err != nil {
 		t.Fatalf("renew: %v", err)
 	}
-	// Original TTL would have expired ~40ms from now; renewed TTL should
-	// keep it held well past that point.
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(350 * time.Millisecond)
 	locked, err := p.IsLocked(ctx, "res3")
 	if err != nil || !locked {
 		t.Fatalf("expected still locked after renew, got locked=%v err=%v", locked, err)

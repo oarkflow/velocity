@@ -2,7 +2,7 @@ package lsm
 
 import (
 	"context"
-	"os"
+	"fmt"
 	"sync"
 	"time"
 
@@ -29,9 +29,10 @@ type Plugin struct {
 	flushThresholdBytes int64
 	compactionThreshold int
 
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	stopOnce  sync.Once
+	startOnce sync.Once
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
 
 	mu     sync.RWMutex
 	health api.Health
@@ -44,7 +45,7 @@ type Plugin struct {
 func New() *Plugin {
 	return &Plugin{
 		dir:                 "",
-		alwaysSync:          false,
+		alwaysSync:          true,
 		checkpointEvery:     30 * time.Second,
 		reapEvery:           30 * time.Second,
 		flushThresholdBytes: 4 << 20,
@@ -62,13 +63,17 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	cfg := k.Config().Scoped(p.Name())
 	p.dir = cfg.String("dir", "")
 	if p.dir == "" {
-		dir, err := os.MkdirTemp("", "velocity-lsm-*")
-		if err != nil {
-			return err
-		}
-		p.dir = dir
+		// No silent temp dir: durable data in an unnamed temp directory
+		// is data loss with extra steps. Require an explicit dir, or
+		// use storage-mem for ephemeral embedding.
+		return fmt.Errorf("storage-lsm: config \"dir\" is required (refusing to silently use a temp dir); set dir or use storage-mem")
 	}
-	p.alwaysSync = cfg.Bool("always_sync", false)
+	// always_sync defaults TRUE: an acked Put survives power loss.
+	// Setting it false is an explicit durability/performance trade:
+	// acked writes may sit in the WAL buffer and be lost on process or
+	// power crash until the next sync/flush/commit_interval tick.
+	// Batch always fsyncs regardless.
+	p.alwaysSync = cfg.Bool("always_sync", true)
 	// fsync_mode: "full" (default) = os.File.Sync(), which is
 	// fcntl(F_FULLFSYNC) on Darwin — survives real power loss, at real
 	// hardware cost (measured ~1.5-2.5ms/call on this project's dev
@@ -78,7 +83,11 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	// See FsyncMode's doc comment in wal.go for the full explanation and
 	// why this distinction exists at all (a real benchmark investigation,
 	// not a guess).
-	p.fsyncMode = ParseFsyncMode(cfg.String("fsync_mode", "full"))
+	fsyncMode, err := ParseFsyncModeStrict(cfg.String("fsync_mode", "full"))
+	if err != nil {
+		return err
+	}
+	p.fsyncMode = fsyncMode
 	// commit_interval: bounded-staleness background commit. When set
 	// (e.g. "1ms"), staged writes are fsynced at least this often even
 	// with always_sync: false — one fsync covers every write staged in
@@ -91,6 +100,22 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.reapEvery = cfg.Duration("reap_interval", 30*time.Second)
 	p.flushThresholdBytes = int64(cfg.Int("flush_threshold_bytes", 4<<20))
 	p.compactionThreshold = cfg.Int("compaction_threshold", 4)
+	// Invalid intervals are config errors, not ticker panics.
+	if p.commitInterval < 0 {
+		return fmt.Errorf("storage-lsm: commit_interval must not be negative (got %s)", p.commitInterval)
+	}
+	if p.checkpointEvery <= 0 {
+		return fmt.Errorf("storage-lsm: checkpoint_interval must be positive (got %s)", p.checkpointEvery)
+	}
+	if p.reapEvery <= 0 {
+		return fmt.Errorf("storage-lsm: reap_interval must be positive (got %s)", p.reapEvery)
+	}
+	if p.flushThresholdBytes <= 0 {
+		return fmt.Errorf("storage-lsm: flush_threshold_bytes must be positive (got %d)", p.flushThresholdBytes)
+	}
+	if p.compactionThreshold < 2 {
+		return fmt.Errorf("storage-lsm: compaction_threshold must be >= 2 (got %d)", p.compactionThreshold)
+	}
 
 	engine, err := Open(p.dir, p.alwaysSync,
 		WithFlushThreshold(p.flushThresholdBytes),
@@ -105,6 +130,8 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.engine = engine
 
 	if err := k.Registry().Provide("storage", p.engine); err != nil {
+		p.engine.Close()
+		p.engine = nil
 		return err
 	}
 	p.setHealth("ok", "opened at "+p.dir)
@@ -112,8 +139,10 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 }
 
 func (p *Plugin) Start(ctx context.Context) error {
-	p.wg.Add(1)
-	go p.loop()
+	p.startOnce.Do(func() {
+		p.wg.Add(1)
+		go p.loop()
+	})
 	return nil
 }
 
@@ -146,7 +175,9 @@ func (p *Plugin) Stop(ctx context.Context) error {
 	if p.engine == nil {
 		return nil
 	}
-	return p.engine.Close()
+	err := p.engine.Close()
+	p.engine = nil
+	return err
 }
 
 func (p *Plugin) Health() api.Health {

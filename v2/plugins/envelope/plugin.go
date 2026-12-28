@@ -80,14 +80,20 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	// Dependencies()-graph boot ordering above. See
 	// docs/ARCHITECTURE.md section (c) for why these are two different
 	// namespaces.
-	storageSvc := k.Registry().MustLookup("storage")
+	storageSvc, ok := k.Registry().Lookup("storage")
+	if !ok {
+		return fmt.Errorf("envelope: no \"storage\" service registered")
+	}
 	storage, ok := storageSvc.(api.StorageBackend)
 	if !ok {
 		return fmt.Errorf("envelope: service %q does not implement api.StorageBackend", "storage")
 	}
 	p.storage = storage
 
-	cryptoSvc := k.Registry().MustLookup("crypto")
+	cryptoSvc, ok := k.Registry().Lookup("crypto")
+	if !ok {
+		return fmt.Errorf("envelope: no \"crypto\" service registered")
+	}
 	crypto, ok := cryptoSvc.(api.CryptoProvider)
 	if !ok {
 		return fmt.Errorf("envelope: service %q does not implement api.CryptoProvider", "crypto")
@@ -99,7 +105,12 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 
 func (p *Plugin) Start(ctx context.Context) error { return nil }
 func (p *Plugin) Stop(ctx context.Context) error  { return nil }
-func (p *Plugin) Health() api.Health              { return api.Health{Status: "ok"} }
+func (p *Plugin) Health() api.Health {
+	if p.storage == nil || p.crypto == nil {
+		return api.Health{Status: "down", Detail: "not initialized"}
+	}
+	return api.Health{Status: "ok"}
+}
 
 var _ api.Plugin = (*Plugin)(nil)
 var _ api.EnvelopeService = (*Plugin)(nil)
@@ -118,7 +129,40 @@ type record struct {
 	Custody   []api.CustodyEvent     `json:"custody"`
 }
 
-func storageKey(id string) []byte { return []byte("envelope/" + id + "/data") }
+func tenantPrefix(ctx context.Context) string {
+	if tenant, ok := api.TenantFromContext(ctx); ok && tenant != "" {
+		return "tenant/" + tenant + "/"
+	}
+	return ""
+}
+
+func storageKey(ctx context.Context, id string) []byte {
+	return []byte(tenantPrefix(ctx) + "envelope/" + id + "/data")
+}
+
+func aad(ctx context.Context, id string) []byte {
+	tenant, _ := api.TenantFromContext(ctx)
+	return []byte(fmt.Sprintf("envelope:%d:%s|%d:%s", len(tenant), tenant, len(id), id))
+}
+
+// verifyCustody checks sequence contiguity, PrevHash linkage, and
+// EventHash recomputation.
+func verifyCustody(r record) error {
+	prev := ""
+	for i, ev := range r.Custody {
+		if ev.Sequence != i {
+			return fmt.Errorf("envelope: custody sequence gap at %d (got %d)", i, ev.Sequence)
+		}
+		if ev.PrevHash != prev {
+			return fmt.Errorf("envelope: custody chain broken at sequence %d", i)
+		}
+		if want := hashCustodyEvent(ev.PrevHash, ev.Actor, ev.Action, ev.Notes, ev.Timestamp); want != ev.EventHash {
+			return fmt.Errorf("envelope: custody hash mismatch at sequence %d (tampered)", i)
+		}
+		prev = ev.EventHash
+	}
+	return nil
+}
 
 func newID() (string, error) {
 	b := make([]byte, 16)
@@ -147,11 +191,11 @@ func (p *Plugin) seal(ctx context.Context, id string, r record) ([]byte, error) 
 	if err != nil {
 		return nil, fmt.Errorf("envelope: marshal: %w", err)
 	}
-	return p.crypto.Encrypt(ctx, plaintext, []byte("envelope:"+id))
+	return p.crypto.Encrypt(ctx, plaintext, aad(ctx, id))
 }
 
 func (p *Plugin) unseal(ctx context.Context, id string, sealed []byte) (record, error) {
-	plaintext, err := p.crypto.Decrypt(ctx, sealed, []byte("envelope:"+id))
+	plaintext, err := p.crypto.Decrypt(ctx, sealed, aad(ctx, id))
 	if err != nil {
 		return record{}, fmt.Errorf("envelope: unseal %q: %w", id, err)
 	}
@@ -159,11 +203,17 @@ func (p *Plugin) unseal(ctx context.Context, id string, sealed []byte) (record, 
 	if err := json.Unmarshal(plaintext, &r); err != nil {
 		return record{}, fmt.Errorf("envelope: unmarshal %q: %w", id, err)
 	}
+	if r.ID != id {
+		return record{}, fmt.Errorf("envelope: record id %q does not match key id %q", r.ID, id)
+	}
+	if err := verifyCustody(r); err != nil {
+		return record{}, err
+	}
 	return r, nil
 }
 
 func (p *Plugin) load(ctx context.Context, id string) (record, error) {
-	sealed, ok, err := p.storage.Get(ctx, storageKey(id))
+	sealed, ok, err := p.storage.Get(ctx, storageKey(ctx, id))
 	if err != nil {
 		return record{}, err
 	}
@@ -178,7 +228,7 @@ func (p *Plugin) save(ctx context.Context, r record) error {
 	if err != nil {
 		return fmt.Errorf("envelope: seal: %w", err)
 	}
-	return p.storage.Put(ctx, api.Entry{Key: storageKey(r.ID), Value: sealed})
+	return p.storage.Put(ctx, api.Entry{Key: storageKey(ctx, r.ID), Value: sealed})
 }
 
 func toAPI(r record) api.Envelope {
@@ -203,11 +253,27 @@ func (p *Plugin) Create(ctx context.Context, actor string, env api.Envelope) (ap
 
 	id := env.ID
 	if id == "" {
-		var err error
-		id, err = newID()
-		if err != nil {
-			return api.Envelope{}, fmt.Errorf("envelope: generate id: %w", err)
+		for attempt := 0; attempt < 8; attempt++ {
+			var err error
+			id, err = newID()
+			if err != nil {
+				return api.Envelope{}, fmt.Errorf("envelope: generate id: %w", err)
+			}
+			if _, exists, err := p.storage.Get(ctx, storageKey(ctx, id)); err != nil {
+				return api.Envelope{}, err
+			} else if !exists {
+				break
+			}
+			id = ""
 		}
+		if id == "" {
+			return api.Envelope{}, fmt.Errorf("envelope: could not generate a unique id")
+		}
+	} else if _, exists, err := p.storage.Get(ctx, storageKey(ctx, id)); err != nil {
+		return api.Envelope{}, err
+	} else if exists {
+		// Never overwrite: custody ledger must not be reset.
+		return api.Envelope{}, fmt.Errorf("envelope: %q already exists", id)
 	}
 
 	now := time.Now()
@@ -284,7 +350,7 @@ func (p *Plugin) AppendCustodyEvent(ctx context.Context, id, actor, action, note
 // including the ID, since it's bound in as AAD — causes Import's Decrypt
 // to fail outright rather than silently accepting altered content.
 func (p *Plugin) Export(ctx context.Context, id string, w io.Writer) error {
-	sealed, ok, err := p.storage.Get(ctx, storageKey(id))
+	sealed, ok, err := p.storage.Get(ctx, storageKey(ctx, id))
 	if err != nil {
 		return err
 	}
@@ -310,12 +376,17 @@ func writeLengthPrefixed(w io.Writer, b []byte) error {
 	return err
 }
 
+const maxImportChunk = 64 << 20
+
 func readLengthPrefixed(r io.Reader) ([]byte, error) {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(lenBuf[:])
+	if n > maxImportChunk {
+		return nil, fmt.Errorf("envelope: length %d exceeds import cap %d", n, maxImportChunk)
+	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, err
@@ -347,7 +418,12 @@ func (p *Plugin) Import(ctx context.Context, r io.Reader) (api.Envelope, error) 
 	// was tampered with independently of the sealed payload, the AAD
 	// mismatch makes Decrypt fail here too — the ID is authenticated
 	// exactly as strongly as the payload.
-	plaintext, err := p.crypto.Decrypt(ctx, sealed, []byte("envelope:"+id))
+	// No trailing bytes.
+	var extra [1]byte
+	if n, _ := r.Read(extra[:]); n > 0 {
+		return api.Envelope{}, fmt.Errorf("envelope: trailing bytes after import payload")
+	}
+	plaintext, err := p.crypto.Decrypt(ctx, sealed, aad(ctx, id))
 	if err != nil {
 		return api.Envelope{}, fmt.Errorf("envelope: import rejected, seal did not verify (tampered or wrong key): %w", err)
 	}
@@ -355,9 +431,20 @@ func (p *Plugin) Import(ctx context.Context, r io.Reader) (api.Envelope, error) 
 	if err := json.Unmarshal(plaintext, &r2); err != nil {
 		return api.Envelope{}, fmt.Errorf("envelope: unmarshal imported record: %w", err)
 	}
-
+	if r2.ID != id {
+		return api.Envelope{}, fmt.Errorf("envelope: stream id %q does not match record id %q", id, r2.ID)
+	}
+	if err := verifyCustody(r2); err != nil {
+		return api.Envelope{}, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if _, exists, err := p.storage.Get(ctx, storageKey(ctx, id)); err != nil {
+		return api.Envelope{}, err
+	} else if exists {
+		// Reject overwrite/rollback of an existing custody ledger.
+		return api.Envelope{}, fmt.Errorf("envelope: %q already exists; import would overwrite custody", id)
+	}
 	if err := p.save(ctx, r2); err != nil {
 		return api.Envelope{}, err
 	}

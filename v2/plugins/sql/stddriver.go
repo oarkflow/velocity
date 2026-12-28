@@ -2,345 +2,390 @@ package sql
 
 import (
 	"context"
-	stdsql "database/sql"
+	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"reflect"
+	"time"
 
-	sqlparser "github.com/oarkflow/sqlparser"
-	"github.com/oarkflow/sqlparser/ast"
 	"github.com/oarkflow/velocity/v2/api"
 )
 
-// Open returns a *sql.DB backed by engine, so callers get the full
-// stdlib database/sql API (Query/Exec/Prepare/QueryRow/Scan, connection
-// pooling, etc.) atop the SAME Engine used elsewhere — no SQL execution
-// logic is duplicated here, this file only translates driver.* calls into
-// calls on the existing Engine.
+// database/sql driver.
 //
-// This deliberately does NOT use sql.Register/sql.Open("velocity", dsn):
-// database/sql's global registry maps one driver NAME to one
-// driver.Driver value, but each velocity deployment has its own *Engine
-// instance (there is no DSN string that could identify "which Engine" —
-// it's an in-process Go value, not a network address). sql.OpenDB with a
-// driver.Connector that captures engine by closure is the standard,
-// documented way to adapt a driver that needs a runtime-constructed
-// dependency instead of a DSN — see database/sql/driver's Connector doc.
-func Open(engine *Engine) (*stdsql.DB, error) {
-	if engine == nil {
-		return nil, fmt.Errorf("sql: Open requires a non-nil Engine")
+// Column order is the query's projection order (including SELECT *,
+// aggregates, expressions, duplicates) both inside and outside
+// transactions — the old driver sorted map keys and lost order in Tx.
+// Prepare validates the statement and reports NumInput. LastInsertId
+// is supported. Named arguments (sql.Named) are supported.
+type stdDriver struct{ eng *Engine }
+
+func (d *stdDriver) Open(name string) (driver.Conn, error) {
+	return &stdConn{eng: d.eng}, nil
+}
+
+// RegisterStdDriver registers the engine as a database/sql driver under
+// name (default "velocity-sql"). Registering the same name twice panics
+// in database/sql; callers should register once per name.
+func (e *Engine) RegisterStdDriver(name string) {
+	if name == "" {
+		name = "velocity-sql"
 	}
-	return stdsql.OpenDB(&velocityConnector{engine: engine}), nil
+	sql.Register(name, &stdDriver{eng: e})
 }
 
-type velocityConnector struct{ engine *Engine }
-
-func (c *velocityConnector) Connect(context.Context) (driver.Conn, error) {
-	return &velocityConn{engine: c.engine}, nil
+// OpenDB returns a *sql.DB backed directly by this engine (no global
+// registration needed). Each pooled connection shares the engine.
+func (e *Engine) OpenDB() *sql.DB {
+	return sql.OpenDB(&stdConnector{eng: e})
 }
 
-// Driver satisfies driver.Connector; the returned driver.Driver's Open
-// only works because it closes over the same engine — it is not
-// separately usable via sql.Open("velocity", ...), which has no way to
-// supply an *Engine through a DSN string. Use Open(engine) instead.
-func (c *velocityConnector) Driver() driver.Driver {
-	return &velocityDriver{engine: c.engine}
+type stdConnector struct{ eng *Engine }
+
+func (c *stdConnector) Connect(context.Context) (driver.Conn, error) {
+	return &stdConn{eng: c.eng}, nil
 }
+func (c *stdConnector) Driver() driver.Driver { return &stdDriver{eng: c.eng} }
 
-var _ driver.Connector = (*velocityConnector)(nil)
-
-type velocityDriver struct{ engine *Engine }
-
-func (d *velocityDriver) Open(string) (driver.Conn, error) {
-	if d.engine == nil {
-		return nil, fmt.Errorf("sql: this driver has no bound Engine; use plugins/sql.Open(engine) instead of database/sql.Open with a DSN")
-	}
-	return &velocityConn{engine: d.engine}, nil
-}
-
-var _ driver.Driver = (*velocityDriver)(nil)
-
-// velocityConn adapts one Engine (there is no real "connection" to open —
-// the Engine is already an in-process handle — so every Conn just shares
-// it) to driver.Conn, plus ExecerContext/QueryerContext so database/sql
-// can skip the Prepare round-trip for one-shot calls.
-//
-// database/sql routes ExecContext/QueryContext calls made on a *sql.Tx
-// through this SAME driver.Conn (not through the driver.Tx returned by
-// Begin — driver.Tx is Commit/Rollback ONLY, per its doc comment). So
-// currentTx tracks whether a transaction is active on this connection;
-// when set, Exec/Query below run against it (giving real per-Tx
-// commit/rollback semantics) instead of against the engine directly.
-// database/sql serializes all use of one driver.Conn to a single
-// goroutine at a time, so this field needs no locking of its own.
-type velocityConn struct {
-	engine    *Engine
-	currentTx api.Tx
-}
-
-func (c *velocityConn) Prepare(query string) (driver.Stmt, error) {
-	return &velocityStmt{conn: c, query: query}, nil
-}
-
-func (c *velocityConn) Close() error { return nil }
-
-func (c *velocityConn) Begin() (driver.Tx, error) {
-	if c.currentTx != nil {
-		return nil, fmt.Errorf("sql: a transaction is already active on this connection")
-	}
-	tx, err := c.engine.Begin(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	c.currentTx = tx
-	return &velocityTx{conn: c, tx: tx}, nil
-}
-
-func (c *velocityConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if c.currentTx != nil {
-		n, err := c.currentTx.Exec(ctx, query, namedValuesToArgs(args)...)
-		if err != nil {
-			return nil, err
-		}
-		return execResult{rows: n}, nil
-	}
-	return execWithEngine(ctx, c.engine, query, namedValuesToArgs(args))
-}
-
-func (c *velocityConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if c.currentTx != nil {
-		rows, err := c.currentTx.Query(ctx, query, namedValuesToArgs(args)...)
-		if err != nil {
-			return nil, err
-		}
-		return &velocityRows{cols: columnOrder(rows), rows: rows}, nil
-	}
-	return queryWithEngine(ctx, c.engine, query, namedValuesToArgs(args))
+type stdConn struct {
+	eng *Engine
+	tx  *tx
 }
 
 var (
-	_ driver.Conn           = (*velocityConn)(nil)
-	_ driver.ExecerContext  = (*velocityConn)(nil)
-	_ driver.QueryerContext = (*velocityConn)(nil)
+	_ driver.Conn               = (*stdConn)(nil)
+	_ driver.ExecerContext      = (*stdConn)(nil)
+	_ driver.QueryerContext     = (*stdConn)(nil)
+	_ driver.ConnPrepareContext = (*stdConn)(nil)
+	_ driver.ConnBeginTx        = (*stdConn)(nil)
+	_ driver.Pinger             = (*stdConn)(nil)
+	_ driver.Validator          = (*stdConn)(nil)
+	_ driver.SessionResetter    = (*stdConn)(nil)
 )
 
-// velocityStmt is a deferred-execution wrapper: Prepare doesn't actually
-// validate or plan anything ahead of time (Engine has no separate
-// prepare step), it just remembers the query text. Exec/Query route
-// through the owning conn so an active transaction (see velocityConn) is
-// respected the same way ExecContext/QueryContext respect it.
-type velocityStmt struct {
-	conn  *velocityConn
-	query string
+func (c *stdConn) Prepare(query string) (driver.Stmt, error) {
+	return c.PrepareContext(context.Background(), query)
 }
 
-func (s *velocityStmt) Close() error { return nil }
-
-// NumInput returns -1 (unknown) rather than parsing the query for '?'
-// count — database/sql then skips its own arg-count validation and lets
-// Engine.Exec/Query's binder report a clear "more placeholders than
-// supplied arguments" error itself if the caller gets it wrong.
-func (s *velocityStmt) NumInput() int { return -1 }
-
-func (s *velocityStmt) Exec(args []driver.Value) (driver.Result, error) {
-	return s.conn.ExecContext(context.Background(), s.query, valuesToNamedValues(args))
-}
-
-func (s *velocityStmt) Query(args []driver.Value) (driver.Rows, error) {
-	return s.conn.QueryContext(context.Background(), s.query, valuesToNamedValues(args))
-}
-
-var _ driver.Stmt = (*velocityStmt)(nil)
-
-func namedValuesToArgs(nv []driver.NamedValue) []any {
-	out := make([]any, len(nv))
-	for i, v := range nv {
-		out[i] = v.Value
-	}
-	return out
-}
-
-func valuesToArgs(v []driver.Value) []any {
-	out := make([]any, len(v))
-	for i, x := range v {
-		out[i] = x
-	}
-	return out
-}
-
-func valuesToNamedValues(v []driver.Value) []driver.NamedValue {
-	out := make([]driver.NamedValue, len(v))
-	for i, x := range v {
-		out[i] = driver.NamedValue{Ordinal: i + 1, Value: x}
-	}
-	return out
-}
-
-func execWithEngine(ctx context.Context, engine *Engine, query string, args []any) (driver.Result, error) {
-	n, err := engine.Exec(ctx, query, args...)
+func (c *stdConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	prepared, err := c.eng.Prepare(ctx, query)
 	if err != nil {
 		return nil, err
 	}
-	return execResult{rows: n}, nil
+	return &stdStmt{conn: c, prepared: prepared.(*preparedStmt), query: query}, nil
 }
 
-type execResult struct{ rows int64 }
-
-// LastInsertId is not supported: Engine's auto-increment path (see
-// execInsert in exec.go) writes the generated value into the inserted
-// row itself rather than returning it out-of-band, and composite/
-// multi-row inserts have no single well-defined "last" id anyway. Callers
-// needing the generated key should SELECT it back by whatever column(s)
-// they inserted, or use a RETURNING-style follow-up query once/if that's
-// added to the parser.
-func (r execResult) LastInsertId() (int64, error) {
-	return 0, fmt.Errorf("sql: LastInsertId is not supported by this driver — read the generated key back via a query instead")
-}
-
-func (r execResult) RowsAffected() (int64, error) { return r.rows, nil }
-
-func queryWithEngine(ctx context.Context, engine *Engine, query string, args []any) (driver.Rows, error) {
-	rows, err := engine.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	return &velocityRows{cols: resultColumnOrder(query, rows), rows: rows}, nil
-}
-
-// resultColumnOrder determines the column order database/sql callers see
-// via Columns()/Scan(). SQL semantics require this to match the SELECT
-// clause's declared order (e.g. "SELECT id, name" must yield id before
-// name) — api.Row is a plain map[string]any with no order of its own, so
-// deriving column order from it directly (as an earlier version of this
-// file did via columnOrder below) is a real bug: Go map iteration order
-// is randomized per-run, so which column landed at index 0 was
-// nondeterministic and could silently transpose values into the wrong
-// Scan() targets.
-//
-// For an explicit (non-"*") column list, re-parsing the query with the
-// same parser the engine itself uses gives the authoritative order. For
-// "SELECT *" (or if re-parsing fails for any reason — it never should,
-// since engine.Query just parsed the same string successfully), this
-// falls back to columnOrder's map-derived order, made deterministic by
-// sorting alphabetically — not necessarily the table's schema-defined
-// order, but at least stable across calls, which map iteration was not.
-func resultColumnOrder(query string, rows []api.Row) []string {
-	parseMu.Lock()
-	stmt, parseErr := sqlparser.ParseStatement(query)
-	parseMu.Unlock()
-	if parseErr == nil {
-		if sel, ok := stmt.(*ast.SelectStmt); ok {
-			if cols, ok := explicitColumnNames(sel.Columns); ok {
-				return cols
-			}
-		}
-	}
-	return columnOrder(rows)
-}
-
-// explicitColumnNames returns the output column names for a fully
-// explicit (no "*") SELECT column list, in declared order, mirroring how
-// projectColumns (exec.go) names each projected column — an alias
-// overrides the expression's own name. ok is false if any column is "*"
-// or has an unsupported expression shape, so the caller falls back.
-func explicitColumnNames(cols []ast.SelectColumn) ([]string, bool) {
-	names := make([]string, 0, len(cols))
-	for _, sc := range cols {
-		if sc.Star {
-			return nil, false
-		}
-		name, ok := columnName(sc.Expr)
-		if !ok {
-			return nil, false
-		}
-		if sc.Alias != nil {
-			name = sc.Alias.Unquoted
-		}
-		names = append(names, name)
-	}
-	return names, true
-}
-
-// columnOrder derives a column order from a []api.Row (a plain map has
-// none of its own) by taking the union of keys, sorted alphabetically for
-// determinism, across all rows — correct as long as every row in one
-// result set has the same columns, which is always true for this
-// engine's SELECT execution (projectColumns/groupAndAggregate apply one
-// column list to every row). Used only as the "SELECT *" fallback —
-// prefer resultColumnOrder, which returns the SQL-semantics-correct order
-// for an explicit column list.
-func columnOrder(rows []api.Row) []string {
-	seen := make(map[string]bool)
-	var cols []string
-	for _, r := range rows {
-		for k := range r {
-			if !seen[k] {
-				seen[k] = true
-				cols = append(cols, k)
-			}
-		}
-	}
-	sort.Strings(cols)
-	return cols
-}
-
-type velocityRows struct {
-	cols []string
-	rows []api.Row
-	idx  int
-}
-
-func (r *velocityRows) Columns() []string { return r.cols }
-func (r *velocityRows) Close() error      { return nil }
-
-func (r *velocityRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.rows) {
-		return io.EOF
-	}
-	row := r.rows[r.idx]
-	r.idx++
-	for i, c := range r.cols {
-		dest[i] = normalizeDriverValue(row[c])
+func (c *stdConn) Close() error {
+	if c.tx != nil {
+		_ = c.tx.Rollback()
+		c.tx = nil
 	}
 	return nil
 }
 
-// normalizeDriverValue coerces an api.Row value into one of the limited
-// set of types database/sql/driver.Value accepts (int64, float64, bool,
-// []byte, string, time.Time, or nil) — e.g. a bare Go `int` (as opposed
-// to int64) would otherwise make database/sql reject the value at Scan
-// time with a type error, even though it's a perfectly ordinary integer.
-func normalizeDriverValue(v any) driver.Value {
-	switch n := v.(type) {
+func (c *stdConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (c *stdConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if opts.ReadOnly {
+		return nil, errors.New("sql: read-only transactions are not supported")
+	}
+	if opts.Isolation != driver.IsolationLevel(sql.LevelDefault) {
+		return nil, errors.New("sql: only the default isolation level is supported")
+	}
+	if c.tx != nil {
+		return nil, errors.New("sql: already in a transaction")
+	}
+	txv, err := c.eng.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.tx = txv.(*tx)
+	return &stdTx{conn: c}, nil
+}
+
+func (c *stdConn) Ping(ctx context.Context) error { return ctx.Err() }
+func (c *stdConn) IsValid() bool                  { return true }
+func (c *stdConn) ResetSession(ctx context.Context) error {
+	if c.tx != nil {
+		_ = c.tx.Rollback()
+		c.tx = nil
+	}
+	return ctx.Err()
+}
+
+func namedArgsToAny(args []driver.NamedValue) []any {
+	out := make([]any, len(args))
+	for i, a := range args {
+		if a.Name != "" {
+			out[i] = api.NamedArg{Name: a.Name, Value: a.Value}
+		} else {
+			out[i] = a.Value
+		}
+	}
+	return out
+}
+
+func (c *stdConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	anyArgs := namedArgsToAny(args)
+	if c.tx != nil {
+		n, err := c.tx.Exec(ctx, query, anyArgs...)
+		if err != nil {
+			return nil, err
+		}
+		return stdResult{rows: n, lastID: lastIDOf(c.eng)}, nil
+	}
+	n, err := c.eng.Exec(ctx, query, anyArgs...)
+	if err != nil {
+		return nil, err
+	}
+	return stdResult{rows: n, lastID: lastIDOf(c.eng)}, nil
+}
+
+func (c *stdConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	anyArgs := namedArgsToAny(args)
+	if c.tx != nil {
+		rs, err := c.tx.QueryOrdered(ctx, query, anyArgs...)
+		if err != nil {
+			return nil, err
+		}
+		return &stdRows{cols: rs.Columns, vals: rs.Values}, nil
+	}
+	rs, err := c.eng.QueryOrdered(ctx, query, anyArgs...)
+	if err != nil {
+		return nil, err
+	}
+	return &stdRows{cols: rs.Columns, vals: rs.Values}, nil
+}
+
+type stdTx struct{ conn *stdConn }
+
+func (t *stdTx) Commit() error {
+	tx := t.conn.tx
+	t.conn.tx = nil
+	if tx == nil {
+		return errors.New("sql: no transaction in progress")
+	}
+	return tx.Commit()
+}
+
+func (t *stdTx) Rollback() error {
+	tx := t.conn.tx
+	t.conn.tx = nil
+	if tx == nil {
+		return errors.New("sql: no transaction in progress")
+	}
+	return tx.Rollback()
+}
+
+type stdStmt struct {
+	conn     *stdConn
+	prepared *preparedStmt
+	query    string
+}
+
+var (
+	_ driver.Stmt              = (*stdStmt)(nil)
+	_ driver.StmtExecContext   = (*stdStmt)(nil)
+	_ driver.StmtQueryContext  = (*stdStmt)(nil)
+	_ driver.NamedValueChecker = (*stdStmt)(nil)
+)
+
+func (s *stdStmt) Close() error  { return s.prepared.Close() }
+func (s *stdStmt) NumInput() int { return s.prepared.NumInput() }
+
+func (s *stdStmt) CheckNamedValue(nv *driver.NamedValue) error {
+	switch nv.Value.(type) {
+	case nil, bool, int64, float64, string, []byte, time.Time:
+		return nil
 	case int:
-		return int64(n)
-	case nil, int64, float64, bool, []byte, string:
-		return v
+		nv.Value = int64(nv.Value.(int))
+		return nil
+	case Decimal:
+		nv.Value = nv.Value.(Decimal).String()
+		return nil
+	case UUID:
+		nv.Value = nv.Value.(UUID).String()
+		return nil
+	case JSONValue:
+		nv.Value = jsonText(nv.Value.(JSONValue))
+		return nil
+	}
+	return driver.ErrSkip
+}
+
+func (s *stdStmt) Exec(args []driver.Value) (driver.Result, error) {
+	named := make([]driver.NamedValue, len(args))
+	for i, a := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: a}
+	}
+	return s.ExecContext(context.Background(), named)
+}
+
+func (s *stdStmt) Query(args []driver.Value) (driver.Rows, error) {
+	named := make([]driver.NamedValue, len(args))
+	for i, a := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: a}
+	}
+	return s.QueryContext(context.Background(), named)
+}
+
+func (s *stdStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	anyArgs := namedArgsToAny(args)
+	if s.conn.tx != nil {
+		// Prepared statement bound to engine; run through Tx for undo.
+		n, err := s.conn.tx.Exec(ctx, s.query, anyArgs...)
+		if err != nil {
+			return nil, err
+		}
+		return stdResult{rows: n, lastID: lastIDOf(s.conn.eng)}, nil
+	}
+	n, err := s.prepared.Exec(ctx, anyArgs...)
+	if err != nil {
+		return nil, err
+	}
+	return stdResult{rows: n, lastID: lastIDOf(s.conn.eng)}, nil
+}
+
+func (s *stdStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	anyArgs := namedArgsToAny(args)
+	if s.conn.tx != nil {
+		rs, err := s.conn.tx.QueryOrdered(ctx, s.query, anyArgs...)
+		if err != nil {
+			return nil, err
+		}
+		return &stdRows{cols: rs.Columns, vals: rs.Values}, nil
+	}
+	rs, err := s.prepared.Query(ctx, anyArgs...)
+	if err != nil {
+		return nil, err
+	}
+	return &stdRows{cols: rs.Columns, vals: rs.Values}, nil
+}
+
+type stdResult struct {
+	rows   int64
+	lastID int64
+}
+
+func (r stdResult) LastInsertId() (int64, error) { return r.lastID, nil }
+func (r stdResult) RowsAffected() (int64, error) { return r.rows, nil }
+
+type stdRows struct {
+	cols []string
+	vals [][]any
+	pos  int
+}
+
+var (
+	_ driver.Rows                           = (*stdRows)(nil)
+	_ driver.RowsColumnTypeScanType         = (*stdRows)(nil)
+	_ driver.RowsColumnTypeDatabaseTypeName = (*stdRows)(nil)
+)
+
+func (r *stdRows) Columns() []string { return r.cols }
+func (r *stdRows) Close() error      { return nil }
+
+func (r *stdRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.vals) {
+		return io.EOF
+	}
+	row := r.vals[r.pos]
+	r.pos++
+	for i := range dest {
+		if i < len(row) {
+			dest[i] = driverValue(row[i])
+		} else {
+			dest[i] = nil
+		}
+	}
+	return nil
+}
+
+func driverValue(v any) driver.Value {
+	switch t := v.(type) {
+	case nil, bool, int64, float64, string, []byte, time.Time:
+		return t
+	case Decimal:
+		return t.String()
+	case UUID:
+		return t.String()
+	case JSONValue:
+		return jsonText(t)
+	case int:
+		return int64(t)
 	default:
-		return fmt.Sprint(n)
+		return fmt.Sprint(v)
 	}
 }
 
-var _ driver.Rows = (*velocityRows)(nil)
-
-// velocityTx clears conn.currentTx on Commit/Rollback so a later
-// Begin/ExecContext on the same *sql.Conn (database/sql pools and reuses
-// driver.Conn values across transactions) doesn't keep routing into a
-// finished transaction.
-type velocityTx struct {
-	conn *velocityConn
-	tx   api.Tx
+func (r *stdRows) ColumnTypeScanType(index int) reflect.Type {
+	for _, row := range r.vals {
+		if index < len(row) && row[index] != nil {
+			switch row[index].(type) {
+			case int64:
+				return reflect.TypeOf(int64(0))
+			case float64:
+				return reflect.TypeOf(float64(0))
+			case string, Decimal, UUID, JSONValue:
+				return reflect.TypeOf("")
+			case bool:
+				return reflect.TypeOf(false)
+			case []byte:
+				return reflect.TypeOf([]byte(nil))
+			case time.Time:
+				return reflect.TypeOf(time.Time{})
+			}
+		}
+	}
+	return reflect.TypeOf(new(any)).Elem()
 }
 
-func (t *velocityTx) Commit() error {
-	t.conn.currentTx = nil
-	return t.tx.Commit()
+func (r *stdRows) ColumnTypeDatabaseTypeName(index int) string {
+	for _, row := range r.vals {
+		if index < len(row) && row[index] != nil {
+			switch row[index].(type) {
+			case int64:
+				return "INTEGER"
+			case float64:
+				return "REAL"
+			case string:
+				return "TEXT"
+			case bool:
+				return "BOOLEAN"
+			case []byte:
+				return "BLOB"
+			case Decimal:
+				return "DECIMAL"
+			case time.Time:
+				return "TIMESTAMP"
+			case UUID:
+				return "UUID"
+			case JSONValue:
+				return "JSON"
+			}
+		}
+	}
+	return ""
 }
 
-func (t *velocityTx) Rollback() error {
-	t.conn.currentTx = nil
-	return t.tx.Rollback()
+func lastIDOf(e *Engine) int64 {
+	id, _ := e.LastInsertID()
+	return id
 }
 
-var _ driver.Tx = (*velocityTx)(nil)
+func jsonText(j JSONValue) string {
+	s, _ := textForm(j)
+	return s
+}
+
+// Open returns a *sql.DB backed by eng (compat helper).
+func Open(eng *Engine) (*sql.DB, error) {
+	if eng == nil {
+		return nil, errors.New("sql: Open requires a non-nil engine")
+	}
+	return eng.OpenDB(), nil
+}

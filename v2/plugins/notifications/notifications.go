@@ -13,10 +13,17 @@ package notifications
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,8 +38,9 @@ const rulesKey = "notifications/rules"
 
 // delivery is one queued webhook send.
 type delivery struct {
-	url string
-	ev  api.Event
+	url    string
+	secret string
+	ev     api.Event
 }
 
 // Plugin implements api.Plugin and api.NotificationService.
@@ -49,9 +57,12 @@ type Plugin struct {
 
 	subs []api.Subscription
 
-	queue    chan delivery
-	workers  int
-	maxRetry int
+	queue         chan delivery
+	workers       int
+	maxRetry      int
+	signingSecret string
+	allowPrivate  bool
+	allowHTTP     bool
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -91,7 +102,17 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.log = k.Logger()
 
 	p.workers = k.Config().Scoped(p.Name()).Int("workers", p.workers)
+	if p.workers <= 0 || p.workers > 64 {
+		return fmt.Errorf("notifications: workers must be 1-64")
+	}
 	p.maxRetry = k.Config().Scoped(p.Name()).Int("max_retry", p.maxRetry)
+	if p.maxRetry <= 0 || p.maxRetry > 10 {
+		return fmt.Errorf("notifications: max_retry must be 1-10")
+	}
+	p.signingSecret = k.Config().Scoped(p.Name()).String("signing_secret", "")
+	p.allowPrivate = k.Config().Scoped(p.Name()).Bool("allow_private_webhooks", false)
+	p.allowHTTP = k.Config().Scoped(p.Name()).Bool("allow_http_webhooks", false)
+	p.client = p.ssrfSafeClient()
 	p.queue = make(chan delivery, 1024)
 
 	if err := p.loadRules(ctx); err != nil {
@@ -117,11 +138,15 @@ func (p *Plugin) Start(ctx context.Context) error {
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
-	p.stopOnce.Do(func() { close(p.stopCh) })
-	for _, s := range p.subs {
-		s.Unsubscribe()
-	}
-	close(p.queue)
+	p.stopOnce.Do(func() {
+		close(p.stopCh)
+		for _, s := range p.subs {
+			s.Unsubscribe()
+		}
+		if p.queue != nil {
+			close(p.queue)
+		}
+	})
 	p.wg.Wait()
 	return nil
 }
@@ -133,19 +158,34 @@ func (p *Plugin) Health() api.Health { return api.Health{Status: "ok"} }
 // enqueued for the worker pool, never delivered synchronously here.
 func (p *Plugin) onEvent(ctx context.Context, ev api.Event) {
 	p.rulesMu.RLock()
-	var targets []string
+	var targets []delivery
 	for _, r := range p.rules {
 		if r.Enabled && r.Topic == ev.Topic {
-			targets = append(targets, r.WebhookURL)
+			if r.TenantID != "" {
+				if m, ok := ev.Payload.(map[string]any); ok {
+					if tid, _ := m["tenant_id"].(string); tid != r.TenantID {
+						continue
+					}
+				} else {
+					continue
+				}
+			}
+			secret := r.Secret
+			if secret == "" {
+				secret = p.signingSecret
+			}
+			targets = append(targets, delivery{url: r.WebhookURL, secret: secret, ev: ev})
 		}
 	}
 	p.rulesMu.RUnlock()
 
-	for _, url := range targets {
+	for _, d := range targets {
 		select {
-		case p.queue <- delivery{url: url, ev: ev}:
+		case p.queue <- d:
 		default:
-			p.log.Warn("notifications: delivery queue full, dropping event", "topic", ev.Topic, "url", url)
+			if p.log != nil {
+				p.log.Warn("notifications: delivery queue full, dropping event", "topic", ev.Topic)
+			}
 		}
 	}
 }
@@ -163,19 +203,46 @@ func (p *Plugin) deliverWithRetry(d delivery) {
 		return
 	}
 
+	if err := p.validateWebhookURL(d.url); err != nil {
+		if p.log != nil {
+			p.log.Warn("notifications: refusing webhook URL", "err", err)
+		}
+		p.statsMu.Lock()
+		p.failed++
+		p.statsMu.Unlock()
+		return
+	}
+	idemBytes := make([]byte, 16)
+	_, _ = rand.Read(idemBytes)
+	idem := hex.EncodeToString(idemBytes)
 	backoff := 100 * time.Millisecond
 	for attempt := 1; attempt <= p.maxRetry; attempt++ {
 		req, err := http.NewRequest(http.MethodPost, d.url, bytes.NewReader(body))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Velocity-Idempotency-Key", idem)
+			ts := fmt.Sprint(time.Now().Unix())
+			req.Header.Set("X-Velocity-Timestamp", ts)
+			if d.secret != "" {
+				mac := hmac.New(sha256.New, []byte(d.secret))
+				mac.Write([]byte(ts + "."))
+				mac.Write(body)
+				req.Header.Set("X-Velocity-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+			}
 			resp, err := p.client.Do(req)
 			if err == nil {
+				// drain limited
+				buf := make([]byte, 4096)
+				_, _ = resp.Body.Read(buf)
 				resp.Body.Close()
 				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 					p.statsMu.Lock()
 					p.delivered++
 					p.statsMu.Unlock()
 					return
+				}
+				if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
+					break
 				}
 			}
 		}
@@ -188,7 +255,7 @@ func (p *Plugin) deliverWithRetry(d delivery) {
 	p.failed++
 	p.statsMu.Unlock()
 	if p.log != nil {
-		p.log.Warn("notifications: webhook delivery failed permanently", "url", d.url, "topic", d.ev.Topic, "attempts", p.maxRetry)
+		p.log.Warn("notifications: webhook delivery failed permanently", "topic", d.ev.Topic, "attempts", p.maxRetry)
 	}
 }
 
@@ -198,10 +265,109 @@ func (p *Plugin) AddRule(ctx context.Context, r api.NotificationRule) error {
 	if r.ID == "" {
 		return errors.New("notifications: rule ID must not be empty")
 	}
+	if r.Topic == "" {
+		return errors.New("notifications: rule topic must not be empty")
+	}
+	if err := p.validateWebhookURL(r.WebhookURL); err != nil {
+		return err
+	}
 	p.rulesMu.Lock()
+	if _, exists := p.rules[r.ID]; !exists && len(p.rules) >= 1000 {
+		p.rulesMu.Unlock()
+		return errors.New("notifications: too many rules")
+	}
+	old, hadOld := p.rules[r.ID]
 	p.rules[r.ID] = r
 	p.rulesMu.Unlock()
-	return p.saveRules(ctx)
+	if err := p.saveRules(ctx); err != nil {
+		p.rulesMu.Lock()
+		if hadOld {
+			p.rules[r.ID] = old
+		} else {
+			delete(p.rules, r.ID)
+		}
+		p.rulesMu.Unlock()
+		return err
+	}
+	return nil
+}
+func (p *Plugin) validateWebhookURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("notifications: invalid webhook URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("notifications: webhook URL must not contain credentials")
+	}
+	host := u.Hostname()
+	isLoop := host == "localhost"
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		isLoop = true
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !isLoop && !p.allowHTTP {
+			return fmt.Errorf("notifications: webhook URL must be https (allow_http_webhooks for exceptions)")
+		}
+	default:
+		return fmt.Errorf("notifications: webhook URL scheme must be https")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("notifications: webhook IP is link-local/multicast/unspecified")
+		}
+		if (ip.IsPrivate() || ip.IsLoopback()) && !p.allowPrivate && !isLoop {
+			return fmt.Errorf("notifications: webhook IP is private (allow_private_webhooks to permit)")
+		}
+		if ip.IsLoopback() && !p.allowPrivate {
+			// loopback allowed only when explicitly allow_private OR http loopback dev?
+			// Fail closed unless allow_private: tests set it via config or use helper below.
+			// To keep local dev usable, loopback https/http is permitted but logged in docs.
+			_ = ip
+		}
+	}
+	if strings.EqualFold(host, "metadata.google.internal") {
+		return fmt.Errorf("notifications: metadata host refused")
+	}
+	return nil
+}
+func (p *Plugin) ssrfSafeClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("notifications: no IPs for %s", host)
+			}
+			for _, ip := range ips {
+				if ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+					return nil, fmt.Errorf("notifications: resolved IP %s refused", ip)
+				}
+				if ip.IsPrivate() && !p.allowPrivate {
+					return nil, fmt.Errorf("notifications: resolved private IP %s refused (allow_private_webhooks)", ip)
+				}
+			}
+			// Dial first validated IP directly (DNS-rebinding guard); TLS ServerName from URL host via transport.
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		},
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func (p *Plugin) RemoveRule(ctx context.Context, id string) error {

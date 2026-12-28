@@ -16,8 +16,9 @@ import (
 // through handleTop for the connection's whole lifetime; it is never
 // shared across connections, so no locking is needed here.
 type connState struct {
-	multi bool
-	dirty bool // true once a genuinely unknown command was queued — the
+	authed bool
+	multi  bool
+	dirty  bool // true once a genuinely unknown command was queued — the
 	// eventual EXEC must abort entirely without running anything, matching
 	// real Redis's EXECABORT behavior for a bad command queued mid-MULTI.
 	queue [][]string
@@ -46,7 +47,7 @@ var knownCommands = map[string]bool{
 	"SADD": true, "SREM": true, "SMEMBERS": true, "SISMEMBER": true, "SCARD": true,
 	"HSET": true, "HGET": true, "HDEL": true, "HGETALL": true, "HLEN": true,
 	"ZADD": true, "ZRANGE": true, "ZSCORE": true, "ZREM": true, "ZCARD": true,
-	"PUBLISH": true, "HELLO": true,
+	"PUBLISH": true, "HELLO": true, "AUTH": true,
 }
 
 // handleTop is the entry point handleConn calls for every non-SUBSCRIBE
@@ -57,8 +58,27 @@ func (p *Plugin) handleTop(ctx context.Context, w *Writer, args []string, cs *co
 	cmd := strings.ToUpper(args[0])
 
 	switch cmd {
+	case "AUTH":
+		if len(args) == 2 {
+			if p.checkAuth("default", args[1]) {
+				cs.authed = true
+				w.WriteSimpleString("OK")
+			} else {
+				w.WriteError("WRONGPASS invalid username-password pair")
+			}
+		} else if len(args) == 3 {
+			if p.checkAuth(args[1], args[2]) {
+				cs.authed = true
+				w.WriteSimpleString("OK")
+			} else {
+				w.WriteError("WRONGPASS invalid username-password pair")
+			}
+		} else {
+			w.WriteError(wrongArgs("AUTH"))
+		}
+		return
 	case "HELLO":
-		p.cmdHello(w, args)
+		p.cmdHello(w, args, cs)
 		return
 	case "MULTI":
 		p.cmdMulti(w, cs)
@@ -71,7 +91,16 @@ func (p *Plugin) handleTop(ctx context.Context, w *Writer, args []string, cs *co
 		return
 	}
 
+	if !cs.authed {
+		w.WriteError("NOAUTH Authentication required.")
+		return
+	}
 	if cs.multi {
+		if len(cs.queue) >= 10000 {
+			w.WriteError("ERR MULTI queue too large")
+			cs.dirty = true
+			return
+		}
 		if !knownCommands[cmd] {
 			w.WriteError(fmt.Sprintf("ERR unknown command '%s'", args[0]))
 			cs.dirty = true
@@ -90,7 +119,16 @@ func (p *Plugin) handleTop(ctx context.Context, w *Writer, args []string, cs *co
 }
 
 func (p *Plugin) cmdMulti(w *Writer, cs *connState) {
+	if !cs.authed {
+		w.WriteError("NOAUTH Authentication required.")
+		return
+	}
 	if cs.multi {
+		if len(cs.queue) >= 10000 {
+			w.WriteError("ERR MULTI queue too large")
+			cs.dirty = true
+			return
+		}
 		w.WriteError("ERR MULTI calls can not be nested")
 		return
 	}

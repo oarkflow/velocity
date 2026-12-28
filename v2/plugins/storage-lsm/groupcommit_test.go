@@ -27,15 +27,26 @@ func TestGroupCommit_ConcurrentPutsCoalesceFsyncs(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, n)
 	wg.Add(n)
+	// Start barrier: without it, on a fast (tmpfs) fsync each Put can
+	// complete before the next goroutine is even scheduled, so the
+	// writers are never actually concurrent and there is nothing to
+	// coalesce — a scheduling artifact, not a group-commit failure.
+	start := make(chan struct{})
+	var ready sync.WaitGroup
+	ready.Add(n)
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			defer wg.Done()
+			ready.Done()
+			<-start
 			errs[i] = e.Put(ctx, api.Entry{
 				Key:   []byte(fmt.Sprintf("k%d", i)),
 				Value: []byte(fmt.Sprintf("v%d", i)),
 			})
 		}(i)
 	}
+	ready.Wait()
+	close(start)
 	wg.Wait()
 
 	for i, err := range errs {
@@ -105,7 +116,7 @@ func TestGroupCommit_AcknowledgedWritesSurviveCrash(t *testing.T) {
 	// TestCrashDuringFlushRecoversFromWALAlone uses. Every Put above
 	// already returned successfully, so every one of them must have been
 	// durably fsynced BEFORE this point, group commit or not.
-	e.w.f.Close()
+	simulateCrash(e)
 
 	e2, err := Open(dir, true)
 	if err != nil {

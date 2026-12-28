@@ -47,6 +47,9 @@ func loadTerm(ctx context.Context, sb api.StorageBackend) (int64, error) {
 	if !ok {
 		return 0, nil
 	}
+	if len(v) != 8 {
+		return 0, fmt.Errorf("raft: corrupt term value length %d", len(v))
+	}
 	return int64(binary.BigEndian.Uint64(v)), nil
 }
 
@@ -102,6 +105,9 @@ func loadLog(ctx context.Context, sb api.StorageBackend) ([]LogEntry, error) {
 		var e LogEntry
 		if err := json.Unmarshal(it.Value(), &e); err != nil {
 			return nil, fmt.Errorf("raft: corrupt log entry: %w", err)
+		}
+		if e.Index != int64(len(out))+1 || e.Term < 0 {
+			return nil, fmt.Errorf("raft: corrupt log sequence at index %d", e.Index)
 		}
 		out = append(out, e)
 	}

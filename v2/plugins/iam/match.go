@@ -16,7 +16,20 @@ func patternMatches(pattern, value string) bool {
 		return true
 	}
 	if strings.HasSuffix(pattern, "*") {
-		return strings.HasPrefix(value, pattern[:len(pattern)-1])
+		prefix := pattern[:len(pattern)-1]
+		if !strings.HasPrefix(value, prefix) {
+			return false
+		}
+		if len(value) == len(prefix) {
+			return true
+		}
+		// Boundary rule: kv:Get* must not match kv:GetawaySecrets.
+		last := prefix[len(prefix)-1]
+		if last == ':' || last == '/' || last == '-' || last == '_' || last == '.' {
+			return true
+		}
+		next := value[len(prefix)]
+		return next == ':' || next == '/' || next == '-' || next == '_' || next == '.'
 	}
 	return pattern == value
 }
@@ -29,6 +42,15 @@ func patternMatches(pattern, value string) bool {
 func anyPatternMatches(patterns []string, value string) bool {
 	for _, p := range patterns {
 		if patternMatches(p, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func anyActionMatches(patterns []string, action string) bool {
+	for _, p := range patterns {
+		if patternMatches(strings.ToLower(p), strings.ToLower(action)) {
 			return true
 		}
 	}

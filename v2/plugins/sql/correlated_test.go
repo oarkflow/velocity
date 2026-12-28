@@ -31,6 +31,10 @@ func setupOrdersItems(t *testing.T) *Engine {
 		t.Fatalf("insert order 2: %v", err)
 	}
 	// Only order 1 has items.
+	// Declared index (v2.1: no auto-index-every-column).
+	if _, err := e.Exec(ctx, "CREATE INDEX idx_items_order ON items(order_id)"); err != nil {
+		t.Fatalf("create index: %v", err)
+	}
 	if _, err := e.Exec(ctx, "INSERT INTO items (id, order_id, sku) VALUES (100, 1, 'widget')"); err != nil {
 		t.Fatalf("insert item: %v", err)
 	}

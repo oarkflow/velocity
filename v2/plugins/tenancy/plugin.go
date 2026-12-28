@@ -74,6 +74,9 @@ func (p *Plugin) CreateTenant(ctx context.Context, id string, quota api.TenantQu
 	if !api.ValidTenantID(id) {
 		return fmt.Errorf("tenancy: invalid tenant id %q (must be non-empty and not contain '/')", id)
 	}
+	if quota.MaxKeys < 0 || quota.MaxBytes < 0 {
+		return fmt.Errorf("tenancy: quota must not be negative")
+	}
 	buf, err := json.Marshal(tenantMeta{Quota: quota})
 	if err != nil {
 		return err
@@ -122,6 +125,9 @@ func (p *Plugin) SetQuota(ctx context.Context, id string, quota api.TenantQuota)
 	if !api.ValidTenantID(id) {
 		return fmt.Errorf("tenancy: invalid tenant id %q", id)
 	}
+	if quota.MaxKeys < 0 || quota.MaxBytes < 0 {
+		return fmt.Errorf("tenancy: quota must not be negative")
+	}
 	buf, err := json.Marshal(tenantMeta{Quota: quota})
 	if err != nil {
 		return err
@@ -130,6 +136,9 @@ func (p *Plugin) SetQuota(ctx context.Context, id string, quota api.TenantQuota)
 }
 
 func (p *Plugin) Usage(ctx context.Context, id string) (int64, int64, error) {
+	if !api.ValidTenantID(id) {
+		return 0, 0, fmt.Errorf("tenancy: invalid tenant id %q", id)
+	}
 	it, err := p.storage.Scan(ctx, []byte(dataPrefix(id)))
 	if err != nil {
 		return 0, 0, err

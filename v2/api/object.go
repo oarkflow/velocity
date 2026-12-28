@@ -16,6 +16,8 @@ type ObjectMeta struct {
 	ETag        string
 	Tags        map[string]string
 	CreatedAt   time.Time
+	// StorageClass is set by lifecycle transition ("" = STANDARD).
+	StorageClass string
 }
 
 // LockMode mirrors S3 Object Lock semantics: GOVERNANCE can be bypassed by
@@ -105,4 +107,32 @@ type ObjectService interface {
 	// AbortMultipart discards an in-progress multipart upload and any
 	// parts already uploaded for it.
 	AbortMultipart(ctx context.Context, bucket, key, uploadID string) error
+}
+
+// PutObjectOptions carries conditional-write preconditions (S3
+// If-None-Match / If-Match). IfNoneMatch "*" means create-only; IfMatchETag
+// must equal the current latest version's ETag.
+type PutObjectOptions struct {
+	IfNoneMatch string
+	IfMatchETag string
+}
+
+// ConditionalObjectService is an OPTIONAL ObjectService capability.
+type ConditionalObjectService interface {
+	PutObjectConditional(ctx context.Context, bucket, key string, r io.Reader, meta ObjectMeta, opts PutObjectOptions) (ObjectMeta, error)
+}
+
+// ObjectListPage is one page of ListObjectsPage. NextToken is the last key
+// returned (pass it back as startAfter); empty means no more pages.
+type ObjectListPage struct {
+	Objects   []ObjectMeta
+	NextToken string
+}
+
+// ObjectPager is an OPTIONAL ObjectService capability: paginated listing
+// with an optional delimiter (keys containing delimiter after prefix are
+// rolled up into CommonPrefixes, S3-style).
+type ObjectPager interface {
+	ListObjectsPage(ctx context.Context, bucket, prefix, delimiter, startAfter string, maxKeys int) (ObjectListPage, []string, error)
+	ListObjectVersions(ctx context.Context, bucket, prefix string) ([]ObjectMeta, error)
 }

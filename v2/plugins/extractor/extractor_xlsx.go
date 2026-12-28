@@ -30,6 +30,11 @@ func extractXLSX(content []byte) (api.ExtractedContent, error) {
 	if err != nil {
 		return api.ExtractedContent{}, fmt.Errorf("extractor/xlsx: not a valid zip/xlsx: %w", err)
 	}
+	if err := checkZip(zr, len(content)); err != nil {
+		return api.ExtractedContent{}, err
+	}
+	if len(zr.File) > 200 { /* sheets checked below */
+	}
 
 	var sharedStrings []string
 	var sheetFiles []*zip.File
@@ -104,7 +109,7 @@ func parseSharedStrings(f *zip.File) ([]string, error) {
 	var strs []string
 	var cur strings.Builder
 	inSI := false
-	dec := xml.NewDecoder(rc)
+	dec := xml.NewDecoder(io.LimitReader(rc, maxZipEntry))
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -122,6 +127,9 @@ func parseSharedStrings(f *zip.File) ([]string, error) {
 			}
 		case xml.EndElement:
 			if se.Name.Local == "si" {
+				if len(strs) >= 100000 {
+					return nil, fmt.Errorf("extractor/xlsx: too many shared strings")
+				}
 				strs = append(strs, cur.String())
 				inSI = false
 			}
@@ -153,7 +161,7 @@ func parseWorksheet(f *zip.File, sharedStrings []string) ([][]string, error) {
 	var curCol int
 	inValue := false
 
-	dec := xml.NewDecoder(rc)
+	dec := xml.NewDecoder(io.LimitReader(rc, maxZipEntry))
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -192,6 +200,9 @@ func parseWorksheet(f *zip.File, sharedStrings []string) ([][]string, error) {
 						val = sharedStrings[idx]
 					}
 				}
+				if curCol > 16383 {
+					return nil, fmt.Errorf("extractor/xlsx: cell column out of range")
+				}
 				if curCol >= 0 {
 					for len(curRow) <= curCol {
 						curRow = append(curRow, "")
@@ -201,10 +212,13 @@ func parseWorksheet(f *zip.File, sharedStrings []string) ([][]string, error) {
 					curRow = append(curRow, val)
 				}
 			case "row":
+				if len(rows) >= 100000 {
+					return nil, fmt.Errorf("extractor/xlsx: too many rows")
+				}
 				rows = append(rows, curRow)
 			}
 		case xml.CharData:
-			if inValue {
+			if inValue && curVal.Len() < 1<<20 {
 				curVal.Write(se)
 			}
 		}
@@ -223,9 +237,15 @@ func columnFromRef(ref string) int {
 		case ch >= 'A' && ch <= 'Z':
 			found = true
 			col = col*26 + int(ch-'A'+1)
+			if col > 20000 {
+				return 20000
+			}
 		case ch >= 'a' && ch <= 'z':
 			found = true
 			col = col*26 + int(ch-'a'+1)
+			if col > 20000 {
+				return 20000
+			}
 		default:
 			if found {
 				return col - 1

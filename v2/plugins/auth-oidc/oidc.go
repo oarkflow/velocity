@@ -64,6 +64,8 @@ type Claims struct {
 	ExpiresAt int64          `json:"exp"`
 	IssuedAt  int64          `json:"iat"`
 	Nonce     string         `json:"nonce,omitempty"`
+	NotBefore int64          `json:"nbf,omitempty"`
+	Azp       string         `json:"azp,omitempty"`
 	Email     string         `json:"email,omitempty"`
 	Name      string         `json:"name,omitempty"`
 	Groups    []string       `json:"groups,omitempty"`
@@ -92,18 +94,24 @@ type JWK struct {
 // Credential is what callers pass to Authenticate: exactly one of Code
 // (to exchange for tokens) or IDToken (to verify directly) should be set.
 type Credential struct {
-	Code        string // authorization code to exchange
-	RedirectURL string // required if Code is set and differs from config default
-	IDToken     string // raw ID token to verify directly
+	Code         string
+	RedirectURL  string
+	IDToken      string
+	Nonce        string // expected nonce; enforced when set, and required for code flow if configured
+	CodeVerifier string // PKCE verifier for code exchange
 }
 
 // Plugin implements api.Plugin and api.AuthProvider.
 type Plugin struct {
-	providerURL  string
-	clientID     string
-	clientSecret string
-	redirectURL  string
-	roleMapping  map[string]string
+	providerURL       string
+	clientID          string
+	clientSecret      string
+	redirectURL       string
+	roleMapping       map[string]string
+	issuer            string
+	allowInsecureHTTP bool
+	expectedNonce     string
+	lastJWKSRefresh   time.Time
 
 	client *http.Client
 
@@ -141,6 +149,18 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.redirectURL = cfg.String("redirect_url", "")
 	if p.providerURL == "" || p.clientID == "" {
 		return fmt.Errorf("auth-oidc: provider_url and client_id are required config keys")
+	}
+	p.issuer = cfg.String("issuer", p.providerURL)
+	p.allowInsecureHTTP = cfg.Bool("allow_insecure_http", false)
+	if strings.HasPrefix(p.providerURL, "http://") && !p.allowInsecureHTTP {
+		u, _ := url.Parse(p.providerURL)
+		host := ""
+		if u != nil {
+			host = u.Hostname()
+		}
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			return fmt.Errorf("auth-oidc: provider_url must be https (set allow_insecure_http=true only for local dev)")
+		}
 	}
 	if rm, ok := cfg.Raw()["role_mapping"].(map[string]any); ok {
 		p.roleMapping = make(map[string]string, len(rm))
@@ -181,7 +201,10 @@ func (p *Plugin) Start(ctx context.Context) error {
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
-	close(p.stopCh)
+	if p.started {
+		close(p.stopCh)
+		p.stopCh = make(chan struct{})
+	}
 	p.started = false
 	return nil
 }
@@ -211,6 +234,20 @@ func (p *Plugin) discover() error {
 	if err := json.Unmarshal(body, &disc); err != nil {
 		return err
 	}
+	if disc.Issuer == "" || disc.JWKSURI == "" {
+		return fmt.Errorf("auth-oidc: discovery missing issuer/jwks_uri")
+	}
+	if p.issuer != "" && strings.TrimRight(disc.Issuer, "/") != strings.TrimRight(p.issuer, "/") {
+		return fmt.Errorf("auth-oidc: discovery issuer %q does not match configured issuer %q", disc.Issuer, p.issuer)
+	}
+	for _, ep := range []string{disc.AuthorizationEndpoint, disc.TokenEndpoint, disc.JWKSURI} {
+		if ep != "" && strings.HasPrefix(ep, "http://") && !p.allowInsecureHTTP {
+			u, _ := url.Parse(ep)
+			if u == nil || (u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1") {
+				return fmt.Errorf("auth-oidc: discovery endpoint must be https: %s", ep)
+			}
+		}
+	}
 	p.discMu.Lock()
 	p.discovery = &disc
 	p.discMu.Unlock()
@@ -239,6 +276,9 @@ func (p *Plugin) fetchJWKS() error {
 	var jwks JWKSDocument
 	if err := json.Unmarshal(body, &jwks); err != nil {
 		return err
+	}
+	if len(jwks.Keys) == 0 {
+		return fmt.Errorf("auth-oidc: JWKS contains no keys; keeping previous keys")
 	}
 	p.jwksMu.Lock()
 	p.jwks = &jwks
@@ -341,11 +381,44 @@ func (p *Plugin) ValidateToken(rawToken string) (*Claims, error) {
 	}
 
 	now := time.Now().Unix()
-	if claims.ExpiresAt > 0 && now > claims.ExpiresAt {
+	const skew = 60
+	if claims.ExpiresAt == 0 {
+		return nil, fmt.Errorf("token missing exp")
+	}
+	if now > claims.ExpiresAt+skew {
 		return nil, fmt.Errorf("token expired")
+	}
+	if claims.Subject == "" {
+		return nil, fmt.Errorf("token missing sub")
+	}
+	// issuer: discovery issuer if loaded, else configured issuer/provider
+	expectedIss := p.issuer
+	p.discMu.RLock()
+	if p.discovery != nil && p.discovery.Issuer != "" {
+		expectedIss = p.discovery.Issuer
+	}
+	p.discMu.RUnlock()
+	if expectedIss != "" && strings.TrimRight(claims.Issuer, "/") != strings.TrimRight(expectedIss, "/") {
+		return nil, fmt.Errorf("invalid issuer")
+	}
+	if claims.NotBefore > 0 && now+skew < claims.NotBefore {
+		return nil, fmt.Errorf("token not yet valid")
+	}
+	if claims.IssuedAt > now+skew {
+		return nil, fmt.Errorf("token issued in future")
 	}
 	if !p.validateAudience(claims.Audience) {
 		return nil, fmt.Errorf("invalid audience")
+	}
+	if claims.Azp != "" && claims.Azp != p.clientID {
+		return nil, fmt.Errorf("invalid azp")
+	}
+	// multi-audience requires azp == clientID
+	if auds, ok := claims.Audience.([]any); ok && len(auds) > 1 && claims.Azp != p.clientID {
+		return nil, fmt.Errorf("multi-audience token requires azp")
+	}
+	if p.expectedNonce != "" && claims.Nonce != p.expectedNonce {
+		return nil, fmt.Errorf("invalid nonce")
 	}
 	return &claims, nil
 }
@@ -372,8 +445,18 @@ func (p *Plugin) verifySignature(alg, kid string, signedContent, signature []byt
 		return fmt.Errorf("JWKS not loaded")
 	}
 
+	if kid == "" {
+		return fmt.Errorf("missing kid")
+	}
 	key := findKey(jwks, kid)
 	if key == nil {
+		p.jwksMu.Lock()
+		if time.Since(p.lastJWKSRefresh) < 30*time.Second {
+			p.jwksMu.Unlock()
+			return fmt.Errorf("key %q not found in JWKS", kid)
+		}
+		p.lastJWKSRefresh = time.Now()
+		p.jwksMu.Unlock()
 		if err := p.fetchJWKS(); err != nil {
 			return fmt.Errorf("key %q not found and JWKS refresh failed: %w", kid, err)
 		}
@@ -401,10 +484,27 @@ func (p *Plugin) verifySignature(alg, kid string, signedContent, signature []byt
 	h.Write(signedContent)
 	hashed := h.Sum(nil)
 
+	if key.Alg != "" && key.Alg != alg {
+		return fmt.Errorf("key alg %q does not match token alg %q", key.Alg, alg)
+	}
+	if key.Use != "" && key.Use != "sig" {
+		return fmt.Errorf("key use %q is not sig", key.Use)
+	}
 	switch key.Kty {
 	case "RSA":
+		if !strings.HasPrefix(alg, "RS") {
+			return fmt.Errorf("alg/key-type mismatch")
+		}
 		return verifyRSA(key, hashFunc, hashed, signature)
 	case "EC":
+		if !strings.HasPrefix(alg, "ES") {
+			return fmt.Errorf("alg/key-type mismatch")
+		}
+		// curve must match alg
+		wantCrv := map[string]string{"ES256": "P-256", "ES384": "P-384", "ES512": "P-521"}[alg]
+		if wantCrv != "" && key.Crv != wantCrv {
+			return fmt.Errorf("curve/alg mismatch")
+		}
 		return verifyECDSA(key, hashed, signature)
 	default:
 		if len(key.X5c) > 0 {
@@ -439,6 +539,9 @@ func verifyRSA(key *JWK, hashFunc crypto.Hash, hashed, signature []byte) error {
 	e := 0
 	for _, b := range eBytes {
 		e = e<<8 + int(b)
+	}
+	if n.BitLen() < 2048 || e < 3 || e%2 == 0 {
+		return fmt.Errorf("weak RSA key")
 	}
 	pubKey := &rsa.PublicKey{N: n, E: e}
 	return rsa.VerifyPKCS1v15(pubKey, hashFunc, hashed, signature)
@@ -540,6 +643,10 @@ func (p *Plugin) Authenticate(ctx context.Context, credential any) (api.Principa
 		idToken = tr.IDToken
 	}
 
+	if cred.Nonce != "" {
+		p.expectedNonce = cred.Nonce
+		defer func() { p.expectedNonce = "" }()
+	}
 	claims, err := p.ValidateToken(idToken)
 	if err != nil {
 		p.deny(ctx, "", err)

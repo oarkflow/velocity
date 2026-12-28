@@ -67,7 +67,7 @@ type fakeServicePlugin struct {
 }
 
 func (f *fakeServicePlugin) Name() string                    { return f.name }
-func (f *fakeServicePlugin) Version() string                 { return "test" }
+func (f *fakeServicePlugin) Version() string                 { return "0.1.0" }
 func (f *fakeServicePlugin) Dependencies() []string          { return nil }
 func (f *fakeServicePlugin) Start(ctx context.Context) error { return nil }
 func (f *fakeServicePlugin) Stop(ctx context.Context) error  { return nil }
@@ -82,7 +82,7 @@ type fakeMultiServicePlugin struct {
 }
 
 func (f *fakeMultiServicePlugin) Name() string                    { return f.name }
-func (f *fakeMultiServicePlugin) Version() string                 { return "test" }
+func (f *fakeMultiServicePlugin) Version() string                 { return "0.1.0" }
 func (f *fakeMultiServicePlugin) Dependencies() []string          { return nil }
 func (f *fakeMultiServicePlugin) Start(ctx context.Context) error { return nil }
 func (f *fakeMultiServicePlugin) Stop(ctx context.Context) error  { return nil }

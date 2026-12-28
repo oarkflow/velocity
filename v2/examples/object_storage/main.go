@@ -107,7 +107,14 @@ func main() {
 	fmt.Printf("DeleteObject with bypassGovernance=true: err=%v (expected: nil)\n", err)
 
 	fmt.Println("\n=== Cleanup ===")
-	must(svc.DeleteObject(ctx, "docs", "readme-copy.txt", "", false))
+	// DeleteBucket refuses a non-empty bucket, versions included
+	// (v2.1 hardening): remove every version explicitly first.
+	versions, err := svc.(api.ObjectPager).ListObjectVersions(ctx, "docs", "")
+	must(err)
+	for _, v := range versions {
+		must(svc.DeleteObject(ctx, "docs", v.Key, v.VersionID, true))
+	}
+	fmt.Printf("deleted %d object version(s)\n", len(versions))
 	must(svc.DeleteBucket(ctx, "docs"))
 	fmt.Println("bucket deleted.")
 

@@ -114,6 +114,12 @@ func setupRangeTable(t *testing.T, eng *Engine) {
 	if _, err := eng.Exec(ctx, `CREATE TABLE items (id INT PRIMARY KEY, age INT, name VARCHAR(255))`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
+	if _, err := eng.Exec(ctx, `CREATE INDEX idx_items_age ON items(age)`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+	if _, err := eng.Exec(ctx, `CREATE INDEX idx_items_name ON items(name)`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
 	// Deliberately include negative numbers, zero, and duplicates, per
 	// directive's correctness bar.
 	ages := []int{-10, -5, 0, 0, 3, 3, 10, 25, 40, 50, 50, 51, 75, 99, -1}
@@ -166,7 +172,7 @@ func TestRangeQuery_MatchesFullScanExactly(t *testing.T) {
 			}
 			got := map[int]bool{}
 			for _, r := range rows {
-				id := int(r["id"].(float64))
+				id := int(r["id"].(int64))
 				got[id] = true
 			}
 			want := bruteForceAges(ages, tc.pred)
@@ -188,6 +194,9 @@ func TestLikePrefix_UsesRangeIndexAndMatchesFullScan(t *testing.T) {
 	if _, err := eng.Exec(ctx, `CREATE TABLE docs (id INT PRIMARY KEY, title VARCHAR(255))`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
+	if _, err := eng.Exec(ctx, `CREATE INDEX idx_docs_title ON docs(title)`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
 	titles := []string{"apple pie", "apple tart", "banana split", "applesauce", "cherry pie"}
 	for i, ti := range titles {
 		if _, err := eng.Exec(ctx, fmt.Sprintf(`INSERT INTO docs (id, title) VALUES (%d, '%s')`, i, ti)); err != nil {
@@ -204,7 +213,7 @@ func TestLikePrefix_UsesRangeIndexAndMatchesFullScan(t *testing.T) {
 	}
 	got := map[int]bool{}
 	for _, r := range rows {
-		got[int(r["id"].(float64))] = true
+		got[int(r["id"].(int64))] = true
 	}
 	want := map[int]bool{0: true, 1: true, 3: true} // "apple pie", "apple tart", "applesauce"
 	if len(got) != len(want) {

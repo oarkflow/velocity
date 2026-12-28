@@ -6,91 +6,120 @@ import (
 	"github.com/oarkflow/velocity/v2/api"
 )
 
-// Set on-disk layout: redisdata/set/<key>/member/<member-bytes> ->
-// presence marker (a single 0x01 byte). SAdd/SRem/SIsMember are direct
-// O(1) point operations; SMembers/SCard are O(cardinality) prefix scans.
-// Storing the raw member bytes in the key (rather than a hash of them)
-// means SMembers can recover the exact original bytes without a separate
-// value lookup or reverse index.
-
-func setMemberKey(key string, member []byte) []byte {
-	return append([]byte("redisdata/set/"+key+"/member/"), member...)
+func setMemberKey(ctx context.Context, key string, member []byte) []byte {
+	return append([]byte(structPrefix(ctx, "set", key)+"member/"), escapeBytes(member)...)
 }
-
-func setPrefix(key string) []byte {
-	return []byte("redisdata/set/" + key + "/member/")
+func setPrefix(ctx context.Context, key string) []byte {
+	return []byte(structPrefix(ctx, "set", key) + "member/")
 }
 
 func (p *Plugin) SAdd(ctx context.Context, key string, members ...[]byte) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, exists, err := p.checkTypeLocked(ctx, key, "set")
+	if err != nil {
+		return 0, err
+	}
+	var ops []api.BatchOp
 	var added int64
+	seen := map[string]bool{}
 	for _, m := range members {
-		k := setMemberKey(key, m)
-		_, ok, err := p.storage.Get(ctx, k)
-		if err != nil {
-			return added, err
-		}
-		if ok {
+		if seen[string(m)] {
 			continue
 		}
-		if err := p.storage.Put(ctx, api.Entry{Key: k, Value: []byte{1}}); err != nil {
-			return added, err
+		seen[string(m)] = true
+		k := setMemberKey(ctx, key, m)
+		if _, ok, err := p.storage.Get(ctx, k); err != nil {
+			return 0, err
+		} else if ok {
+			continue
 		}
+		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: k, Value: []byte{1}}})
 		added++
+	}
+	if added > 0 && !exists {
+		ops = append(ops, registryOp(ctx, key, "set", 0))
+	}
+	if len(ops) > 0 {
+		if err := p.storage.Batch(ctx, ops); err != nil {
+			return 0, err
+		}
 	}
 	return added, nil
 }
 
 func (p *Plugin) SRem(ctx context.Context, key string, members ...[]byte) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "set"); err != nil {
+		return 0, err
+	}
+	var ops []api.BatchOp
 	var removed int64
+	seen := map[string]bool{}
 	for _, m := range members {
-		k := setMemberKey(key, m)
-		_, ok, err := p.storage.Get(ctx, k)
-		if err != nil {
-			return removed, err
-		}
-		if !ok {
+		if seen[string(m)] {
 			continue
 		}
-		if err := p.storage.Delete(ctx, k); err != nil {
-			return removed, err
+		seen[string(m)] = true
+		k := setMemberKey(ctx, key, m)
+		if _, ok, err := p.storage.Get(ctx, k); err != nil {
+			return 0, err
+		} else if !ok {
+			continue
 		}
+		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: k}})
 		removed++
+	}
+	if removed > 0 {
+		card, err := p.countPrefix(ctx, setPrefix(ctx, key))
+		if err != nil {
+			return 0, err
+		}
+		if card-removed == 0 {
+			ops = append(ops, registryDeleteOp(ctx, key))
+		}
+		if err := p.storage.Batch(ctx, ops); err != nil {
+			return 0, err
+		}
 	}
 	return removed, nil
 }
 
 func (p *Plugin) SMembers(ctx context.Context, key string) ([][]byte, error) {
-	it, err := p.storage.Scan(ctx, setPrefix(key))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "set"); err != nil {
+		return nil, err
+	}
+	it, err := p.storage.Scan(ctx, setPrefix(ctx, key))
 	if err != nil {
 		return nil, err
 	}
 	defer it.Close()
-
-	prefixLen := len(setPrefix(key))
+	prefixLen := len(setPrefix(ctx, key))
 	out := [][]byte{}
 	for it.Next() {
-		full := it.Key()
-		member := make([]byte, len(full)-prefixLen)
-		copy(member, full[prefixLen:])
-		out = append(out, member)
+		out = append(out, unescapeBytes(it.Key()[prefixLen:]))
 	}
 	return out, it.Err()
 }
 
 func (p *Plugin) SIsMember(ctx context.Context, key string, member []byte) (bool, error) {
-	_, ok, err := p.storage.Get(ctx, setMemberKey(key, member))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "set"); err != nil {
+		return false, err
+	}
+	_, ok, err := p.storage.Get(ctx, setMemberKey(ctx, key, member))
 	return ok, err
 }
 
 func (p *Plugin) SCard(ctx context.Context, key string) (int64, error) {
-	it, err := p.storage.Scan(ctx, setPrefix(key))
-	if err != nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "set"); err != nil {
 		return 0, err
 	}
-	defer it.Close()
-	var n int64
-	for it.Next() {
-		n++
-	}
-	return n, it.Err()
+	return p.countPrefix(ctx, setPrefix(ctx, key))
 }

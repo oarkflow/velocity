@@ -2,6 +2,7 @@ package compliance
 
 import (
 	"context"
+	"strings"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
@@ -39,11 +40,12 @@ var classLevels = map[string]int{
 }
 
 func classLevel(classification string) int {
-	if v, ok := classLevels[classification]; ok {
+	if v, ok := classLevels[strings.ToLower(strings.TrimSpace(classification))]; ok {
 		return v
 	}
 	return 0
 }
+func ValidClassification(c string) bool { return classLevel(c) > 0 }
 
 // defaultRules is the built-in rule set used when the manifest doesn't
 // configure any (v1 required an operator to author policies explicitly;
@@ -92,7 +94,7 @@ func actionMatches(actions []string, action string) bool {
 		return true
 	}
 	for _, a := range actions {
-		if a == action {
+		if strings.EqualFold(a, action) || a == "*" {
 			return true
 		}
 	}
@@ -103,7 +105,15 @@ func actionMatches(actions []string, action string) bool {
 // plugin's rule set and returns the first denial found, or an allow if no
 // rule denies the request.
 func (p *Plugin) Evaluate(ctx context.Context, subject api.Principal, action, resource, classification string) (api.PolicyDecision, error) {
+	// Stored classification wins over caller-supplied when present.
+	if stored, err := p.GetClassification(ctx, resource); err == nil && stored.Level != "" {
+		classification = stored.Level
+	}
 	level := classLevel(classification)
+	if level == 0 {
+		p.recordViolation(ctx, "unknown-classification", resource, "high")
+		return api.PolicyDecision{Allowed: false, Reason: "unknown or missing classification (fail-closed deny)"}, nil
+	}
 
 	p.rulesMu.RLock()
 	rules := make([]Rule, len(p.rules))

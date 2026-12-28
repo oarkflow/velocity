@@ -13,10 +13,12 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -84,7 +86,10 @@ type Plugin struct {
 
 	// rateLimiter is nil (disabled) unless "rate_limit_rps" > 0 in config
 	// — purely additive, zero behavior change for existing manifests.
-	rateLimiter *perClientLimiter
+	rateLimiter          *perClientLimiter
+	allowUnauthenticated bool
+	metricsToken         string
+	boundAddr            string
 }
 
 // principalContextKey stores the api.Principal produced by a successful
@@ -190,7 +195,9 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 		}
 	}
 
-	p.addr = k.Config().Scoped("web").String("addr", ":8090")
+	p.addr = k.Config().Scoped("web").String("addr", "127.0.0.1:8090")
+	p.allowUnauthenticated = k.Config().Scoped("web").Bool("allow_unauthenticated", false)
+	p.metricsToken = k.Config().Scoped("web").String("metrics_token", "")
 	p.s3AccessKey = k.Config().Scoped("web").String("s3_access_key", "")
 	p.s3SecretKey = k.Config().Scoped("web").String("s3_secret_key", "")
 
@@ -202,7 +209,7 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 
 	// rate_limit_rps == 0 (the default) disables rate limiting entirely —
 	// purely additive, zero behavior change for existing manifests.
-	if rps := k.Config().Scoped("web").Int("rate_limit_rps", 0); rps > 0 {
+	if rps := k.Config().Scoped("web").Int("rate_limit_rps", 10000); rps > 0 {
 		burst := k.Config().Scoped("web").Int("rate_limit_burst", 0)
 		if burst <= 0 {
 			burst = rps
@@ -349,42 +356,63 @@ func (p *Plugin) buildMux() (*routeTable, error) {
 }
 
 func (p *Plugin) Start(ctx context.Context) error {
-	t, err := p.buildMux()
-	if err != nil {
+	if err := refuseNonLoopback("web", p.addr, p.hasAuth(), p.allowUnauthenticated); err != nil {
 		return err
 	}
+	ln, err := net.Listen("tcp", p.addr)
+	if err != nil {
+		return fmt.Errorf("web: listen: %w", err)
+	}
+	return p.serveListener(ln, true)
+}
 
+// ServeListener serves on a caller-supplied listener, applying the same
+// non-loopback-without-auth refusal based on the listener's actual address.
+func (p *Plugin) ServeListener(ln net.Listener) error { return p.serveListener(ln, false) }
+func (p *Plugin) serveListener(ln net.Listener, owned bool) error {
+	if ln == nil {
+		return fmt.Errorf("web: nil listener")
+	}
+	if !listenerIsLoopback(ln) && !p.hasAuth() && !p.allowUnauthenticated {
+		if owned {
+			ln.Close()
+		}
+		return fmt.Errorf("web: refusing non-loopback listener %q without authentication (configure auth or allow_unauthenticated=true)", ln.Addr().String())
+	}
+	t, err := p.buildMux()
+	if err != nil {
+		if owned {
+			ln.Close()
+		}
+		return err
+	}
 	if p.auth == nil && !p.authWarned {
 		p.authWarned = true
-		p.logger.Warn("web: no auth provider registered, /api routes are UNAUTHENTICATED — this is not secure for anything but local/dev use")
+		if p.logger != nil {
+			p.logger.Warn("web: no auth provider registered, /api routes are UNAUTHENTICATED on loopback only unless allow_unauthenticated was set")
+		}
 	}
-
+	if p.tlsCertFile != "" {
+		cert, err := tls.LoadX509KeyPair(p.tlsCertFile, p.tlsKeyFile)
+		if err != nil {
+			if owned {
+				ln.Close()
+			}
+			return fmt.Errorf("web: loading TLS cert/key: %w", err)
+		}
+		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	}
 	p.startTime = time.Now()
-
 	p.startedMu.Lock()
-	p.srv = &http.Server{Addr: p.addr, Handler: t.mux}
+	p.boundAddr = ln.Addr().String()
+	p.srv = &http.Server{Addr: p.boundAddr, Handler: t.mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 120 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	srv := p.srv
 	p.startedMu.Unlock()
-
-	errCh := make(chan error, 1)
-	go func() {
-		var err error
-		if p.tlsCertFile != "" {
-			err = srv.ListenAndServeTLS(p.tlsCertFile, p.tlsKeyFile)
-		} else {
-			err = srv.ListenAndServe()
-		}
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-	}()
-
-	select {
-	case err := <-errCh:
-		return fmt.Errorf("web: listen: %w", err)
-	case <-time.After(50 * time.Millisecond):
-		return nil
+	if p.logger != nil {
+		p.logger.Info("web: listening", "addr", p.boundAddr, "authenticated", p.hasAuth())
 	}
+	go func() { _ = srv.Serve(ln) }()
+	return nil
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
@@ -490,7 +518,7 @@ func (p *Plugin) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "invalid token", http.StatusUnauthorized)
 			return
 		}
-		ctx := context.WithValue(r.Context(), principalContextKey{}, principal)
+		ctx := api.WithPrincipal(context.WithValue(r.Context(), principalContextKey{}, principal), principal)
 		next(w, r.WithContext(ctx))
 	}
 }
@@ -523,7 +551,7 @@ func (p *Plugin) recordMetrics(method, route string, next http.HandlerFunc) http
 
 func (p *Plugin) handleKVPut(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
 	if err != nil {
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 		return
@@ -861,6 +889,10 @@ func (p *Plugin) handleWatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plugin) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !p.metricsAllowed(r) {
+		http.Error(w, "metrics requires loopback, metrics_token, or authentication", http.StatusUnauthorized)
+		return
+	}
 	if p.metrics == nil {
 		http.Error(w, "metrics plugin not registered", http.StatusNotFound)
 		return
@@ -868,4 +900,39 @@ func (p *Plugin) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	body, contentType := p.metrics.Expose()
 	w.Header().Set("Content-Type", contentType)
 	w.Write(body)
+}
+
+func (p *Plugin) metricsAllowed(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return true
+		}
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+	}
+	if p.metricsToken != "" {
+		got := r.Header.Get("X-Metrics-Token")
+		if got == "" {
+			got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		}
+		return subtle.ConstantTimeCompare([]byte(got), []byte(p.metricsToken)) == 1
+	}
+	if p.auth != nil {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if tok != "" && tok != r.Header.Get("Authorization") {
+			_, err := p.auth.Authenticate(r.Context(), tok)
+			return err == nil
+		}
+	}
+	return false
+}
+func (p *Plugin) hasAuth() bool { return p.auth != nil || (p.s3AccessKey != "" && p.s3SecretKey != "") }
+
+// BoundAddr returns actual bound address after Start.
+func (p *Plugin) BoundAddr() string {
+	p.startedMu.Lock()
+	defer p.startedMu.Unlock()
+	return p.boundAddr
 }

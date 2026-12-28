@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,8 +51,13 @@ type Plugin struct {
 	mu  sync.Mutex
 	ids map[string]struct{} // known shard-set ids, for the background scan loop
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	startOnce sync.Once
+	wg        sync.WaitGroup
+	// opMu serializes Store/Heal/Delete per process so a heal cannot
+	// roll back a newer store.
+	opMu sync.Mutex
 
 	health api.Health
 }
@@ -86,6 +92,9 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	parityShards := cfg.Int("parity_shards", DefaultConfig().ParityShards)
 	p.config = Config{DataShards: dataShards, ParityShards: parityShards}
 	p.scanEvery = cfg.Duration("scan_interval", 6*time.Hour)
+	if p.scanEvery <= 0 {
+		return fmt.Errorf("erasure: scan_interval must be positive (got %s)", p.scanEvery)
+	}
 
 	codec, err := NewCodec(p.config)
 	if err != nil {
@@ -111,13 +120,15 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 }
 
 func (p *Plugin) Start(ctx context.Context) error {
-	p.wg.Add(1)
-	go p.scanLoop(ctx)
+	p.startOnce.Do(func() {
+		p.wg.Add(1)
+		go p.scanLoop(ctx)
+	})
 	return nil
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
-	close(p.stopCh)
+	p.stopOnce.Do(func() { close(p.stopCh) })
 	p.wg.Wait()
 	return nil
 }
@@ -126,6 +137,7 @@ func (p *Plugin) Health() api.Health { return p.health }
 
 var _ api.Plugin = (*Plugin)(nil)
 var _ api.ShardStore = (*Plugin)(nil)
+var _ api.ShardDeleter = (*Plugin)(nil)
 
 // scanLoop periodically verifies and self-heals every known shard set,
 // mirroring v1 healing.go's "detect then repair" background loop.
@@ -146,6 +158,31 @@ func (p *Plugin) scanLoop(ctx context.Context) {
 }
 
 func (p *Plugin) scanAndHealAll(ctx context.Context) {
+	// Discover pre-existing shard sets from storage (healing must work
+	// after restart, not only for sets stored by this process). IDs may
+	// contain slashes (object data keys), so strip the known suffix.
+	for _, prefix := range []string{"erasure/", "tenant/"} {
+		it, err := p.storage.Scan(ctx, []byte(prefix))
+		if err != nil {
+			continue
+		}
+		for it.Next() {
+			k := string(it.Key())
+			if strings.HasSuffix(k, "/meta") {
+				id := strings.TrimSuffix(strings.TrimPrefix(k, prefix), "/meta")
+				// tenant form: tenant/<tid>/erasure/<id>/meta — keep the
+				// full remainder; Verify/Heal with global ctx won't find
+				// tenant sets, so only register global ones here and let
+				// tenant sets heal via their tenant ctx. Global id:
+				if prefix == "erasure/" {
+					p.mu.Lock()
+					p.ids[id] = struct{}{}
+					p.mu.Unlock()
+				}
+			}
+		}
+		it.Close()
+	}
 	p.mu.Lock()
 	ids := make([]string, 0, len(p.ids))
 	for id := range p.ids {
@@ -171,9 +208,21 @@ func (p *Plugin) scanAndHealAll(ctx context.Context) {
 
 // --- key scheme ---
 
-func metaKey(id string) []byte { return []byte("erasure/" + id + "/meta") }
-func shardKey(id string, i int) []byte {
-	return []byte(fmt.Sprintf("erasure/%s/shard/%d", id, i))
+func tenantPrefix(ctx context.Context) string {
+	if tenant, ok := api.TenantFromContext(ctx); ok && tenant != "" {
+		return "tenant/" + tenant + "/"
+	}
+	return ""
+}
+
+func metaKey(ctx context.Context, id string) []byte {
+	return []byte(tenantPrefix(ctx) + "erasure/" + id + "/meta")
+}
+func shardKey(ctx context.Context, id string, i int) []byte {
+	return []byte(fmt.Sprintf("%serasure/%s/shard/%d", tenantPrefix(ctx), id, i))
+}
+func shardPrefix(ctx context.Context, id string) string {
+	return tenantPrefix(ctx) + "erasure/" + id + "/"
 }
 
 func hashOf(b []byte) string {
@@ -184,6 +233,11 @@ func hashOf(b []byte) string {
 // --- api.ShardStore ---
 
 func (p *Plugin) StoreShards(ctx context.Context, id string, data []byte) error {
+	if id == "" {
+		return fmt.Errorf("erasure: shard set id must not be empty")
+	}
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
 	shards, err := p.codec.Encode(data)
 	if err != nil {
 		return fmt.Errorf("erasure encode failed: %w", err)
@@ -193,7 +247,7 @@ func (p *Plugin) StoreShards(ctx context.Context, id string, data []byte) error 
 	ops := make([]api.BatchOp, 0, len(shards)+1)
 	for i, shard := range shards {
 		hashes[i] = hashOf(shard)
-		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: shardKey(id, i), Value: shard}})
+		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: shardKey(ctx, id, i), Value: shard}})
 	}
 
 	meta := shardMeta{
@@ -206,21 +260,63 @@ func (p *Plugin) StoreShards(ctx context.Context, id string, data []byte) error 
 	if err != nil {
 		return fmt.Errorf("erasure: marshal metadata: %w", err)
 	}
-	ops = append(ops, api.BatchOp{Entry: api.Entry{Key: metaKey(id), Value: metaBytes}})
+	ops = append(ops, api.BatchOp{Entry: api.Entry{Key: metaKey(ctx, id), Value: metaBytes}})
 
+	// Delete stale shards from a previous larger shard set.
+	if it, err := p.storage.Scan(ctx, []byte(shardPrefix(ctx, id))); err == nil {
+		keep := map[string]bool{string(metaKey(ctx, id)): true}
+		for i := range shards {
+			keep[string(shardKey(ctx, id, i))] = true
+		}
+		for it.Next() {
+			if !keep[string(it.Key())] {
+				ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: append([]byte(nil), it.Key()...)}})
+			}
+		}
+		it.Close()
+	}
 	if err := p.storage.Batch(ctx, ops); err != nil {
 		return fmt.Errorf("erasure: store shards: %w", err)
 	}
+	if tenantPrefix(ctx) == "" {
+		p.mu.Lock()
+		p.ids[id] = struct{}{}
+		p.mu.Unlock()
+	}
+	return nil
+}
 
+// DeleteShards implements api.ShardDeleter.
+func (p *Plugin) DeleteShards(ctx context.Context, id string) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	it, err := p.storage.Scan(ctx, []byte(shardPrefix(ctx, id)))
+	if err != nil {
+		return err
+	}
+	var ops []api.BatchOp
+	for it.Next() {
+		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: append([]byte(nil), it.Key()...)}})
+	}
+	if err := it.Err(); err != nil {
+		it.Close()
+		return err
+	}
+	it.Close()
+	if len(ops) > 0 {
+		if err := p.storage.Batch(ctx, ops); err != nil {
+			return err
+		}
+	}
 	p.mu.Lock()
-	p.ids[id] = struct{}{}
+	delete(p.ids, id)
 	p.mu.Unlock()
 	return nil
 }
 
 func (p *Plugin) loadMeta(ctx context.Context, id string) (shardMeta, error) {
 	var meta shardMeta
-	raw, ok, err := p.storage.Get(ctx, metaKey(id))
+	raw, ok, err := p.storage.Get(ctx, metaKey(ctx, id))
 	if err != nil {
 		return meta, err
 	}
@@ -229,6 +325,19 @@ func (p *Plugin) loadMeta(ctx context.Context, id string) (shardMeta, error) {
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return meta, fmt.Errorf("erasure: unmarshal metadata: %w", err)
+	}
+	if meta.OriginalSize < 0 || meta.DataShards <= 0 || meta.ParityShards <= 0 ||
+		meta.DataShards+meta.ParityShards > 255 ||
+		len(meta.ShardHashes) != meta.DataShards+meta.ParityShards {
+		return meta, fmt.Errorf("erasure: corrupt metadata for %q", id)
+	}
+	for _, h := range meta.ShardHashes {
+		if len(h) != 64 {
+			return meta, fmt.Errorf("erasure: corrupt shard hash in metadata for %q", id)
+		}
+		if _, err := hex.DecodeString(h); err != nil {
+			return meta, fmt.Errorf("erasure: corrupt shard hash in metadata for %q", id)
+		}
 	}
 	return meta, nil
 }
@@ -240,7 +349,7 @@ func (p *Plugin) readVerifiedShards(ctx context.Context, id string, meta shardMe
 	shards := make([][]byte, total)
 	var corrupt []int
 	for i := 0; i < total; i++ {
-		raw, ok, err := p.storage.Get(ctx, shardKey(id, i))
+		raw, ok, err := p.storage.Get(ctx, shardKey(ctx, id, i))
 		if err != nil || !ok {
 			corrupt = append(corrupt, i)
 			continue
@@ -281,6 +390,8 @@ func (p *Plugin) VerifyShards(ctx context.Context, id string) (bool, []int, erro
 }
 
 func (p *Plugin) HealShards(ctx context.Context, id string) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
 	meta, err := p.loadMeta(ctx, id)
 	if err != nil {
 		return err
@@ -310,7 +421,7 @@ func (p *Plugin) HealShards(ctx context.Context, id string) error {
 	ops := make([]api.BatchOp, 0, len(corrupt))
 	newHashes := append([]string(nil), meta.ShardHashes...)
 	for _, idx := range corrupt {
-		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: shardKey(id, idx), Value: newShards[idx]}})
+		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: shardKey(ctx, id, idx), Value: newShards[idx]}})
 		newHashes[idx] = hashOf(newShards[idx])
 	}
 	meta.ShardHashes = newHashes
@@ -318,7 +429,7 @@ func (p *Plugin) HealShards(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	ops = append(ops, api.BatchOp{Entry: api.Entry{Key: metaKey(id), Value: metaBytes}})
+	ops = append(ops, api.BatchOp{Entry: api.Entry{Key: metaKey(ctx, id), Value: metaBytes}})
 
 	return p.storage.Batch(ctx, ops)
 }

@@ -33,3 +33,15 @@ type RaftService interface {
 type RaftFSM interface {
 	Apply(entry []byte) error
 }
+
+// RaftMembershipService: basic dynamic membership (not joint consensus).
+type RaftMembershipService interface {
+	AddPeer(id, addr string) error
+	RemovePeer(id string) error
+	Peers() []string
+}
+
+// RaftSnapshotService: basic snapshot of committed entries.
+type RaftSnapshotService interface {
+	Snapshot() (lastIndex, lastTerm int64, data []byte, err error)
+}

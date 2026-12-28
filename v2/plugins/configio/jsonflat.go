@@ -43,6 +43,9 @@ func (p *Plugin) ExportJSON(ctx context.Context, prefix string) ([]byte, error) 
 // "5432.000000" — the default float64 round-trip through fmt would
 // otherwise misrepresent it.
 func (p *Plugin) ImportJSON(ctx context.Context, prefix string, data []byte) (int, error) {
+	if len(data) > 16<<20 {
+		return 0, errTooManyKeys
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 

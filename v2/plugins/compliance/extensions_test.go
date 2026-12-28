@@ -106,7 +106,7 @@ func TestMaskWithStrategy_ProducesDifferentOutputPerStrategy(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 
-	const resource = "secret/api-key"
+	const resource = "data/api-key"
 	const value = "sk-1234567890"
 
 	reset := func() {
@@ -248,9 +248,17 @@ func TestViolations_WebhookRateLimited(t *testing.T) {
 		}
 	}
 
-	// Webhook delivery happens synchronously inside Evaluate's call chain
-	// in this implementation, so no extra wait is needed.
-	got := atomic.LoadInt32(&delivered)
+	// Webhook delivery is async; poll briefly.
+	var got int32
+	for i := 0; i < 100; i++ {
+		got = atomic.LoadInt32(&delivered)
+		if got >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	got = atomic.LoadInt32(&delivered)
 	if got != 3 {
 		t.Fatalf("expected exactly 3 webhook deliveries (rate limit), got %d", got)
 	}

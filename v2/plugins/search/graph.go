@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/oarkflow/velocity/v2/api"
@@ -35,6 +36,17 @@ const (
 	graphRelPfx    = "search/graph/rel/"
 )
 
+// escapeSeg percent-escapes % and / so ids/relTypes containing slashes
+// cannot collide with other edges. Tenant isolation comes from the KV
+// layer (tenant-scoped keys).
+func escapeSeg(s string) string {
+	return strings.NewReplacer("%", "%25", "/", "%2F").Replace(s)
+}
+
+func unescapeSeg(s string) string {
+	return strings.NewReplacer("%2F", "/", "%25", "%").Replace(s)
+}
+
 func (g *graphStore) AddEntity(ctx context.Context, id string, attrs map[string]any) error {
 	if id == "" {
 		return fmt.Errorf("search: entity id must not be empty")
@@ -43,7 +55,7 @@ func (g *graphStore) AddEntity(ctx context.Context, id string, attrs map[string]
 	if err != nil {
 		return fmt.Errorf("search: encode entity %q attrs: %w", id, err)
 	}
-	return g.kv.Put(ctx, graphEntityPfx+id, data)
+	return g.kv.Put(ctx, graphEntityPfx+escapeSeg(id), data)
 }
 
 func (g *graphStore) AddRelation(ctx context.Context, from, to, relType string, attrs map[string]any) error {
@@ -54,7 +66,7 @@ func (g *graphStore) AddRelation(ctx context.Context, from, to, relType string, 
 	if err != nil {
 		return fmt.Errorf("search: encode relation %s-%s->%s attrs: %w", from, relType, to, err)
 	}
-	return g.kv.Put(ctx, graphRelPfx+from+"/"+relType+"/"+to, data)
+	return g.kv.Put(ctx, graphRelPfx+escapeSeg(from)+"/"+escapeSeg(relType)+"/"+escapeSeg(to), data)
 }
 
 // Traverse performs a real BFS from start, up to depth hops along
@@ -65,7 +77,19 @@ func (g *graphStore) Traverse(ctx context.Context, start string, depth int) ([]s
 		return nil, fmt.Errorf("search: traverse start must not be empty")
 	}
 	if depth < 0 {
-		depth = 0
+		return nil, fmt.Errorf("search: traverse depth must not be negative (got %d)", depth)
+	}
+	// Nonexistent start is an error, not a phantom one-node result.
+	if _, found, err := g.kv.Get(ctx, graphEntityPfx+escapeSeg(start)); err != nil {
+		return nil, err
+	} else if !found {
+		neighbors, err := g.outgoing(ctx, start)
+		if err != nil {
+			return nil, err
+		}
+		if len(neighbors) == 0 {
+			return nil, fmt.Errorf("search: no such entity %q", start)
+		}
 	}
 
 	type queued struct {
@@ -101,7 +125,7 @@ func (g *graphStore) Traverse(ctx context.Context, start string, depth int) ([]s
 }
 
 func (g *graphStore) outgoing(ctx context.Context, from string) ([]string, error) {
-	prefix := graphRelPfx + from + "/"
+	prefix := graphRelPfx + escapeSeg(from) + "/"
 	var out []string
 	cursor := ""
 	for {
@@ -115,7 +139,7 @@ func (g *graphStore) outgoing(ctx context.Context, from string) ([]string, error
 			// splitting on the first '/' recovers <to> even if it did.
 			parts := strings.SplitN(rest, "/", 2)
 			if len(parts) == 2 {
-				out = append(out, parts[1])
+				out = append(out, unescapeSeg(parts[1]))
 			}
 		}
 		if next == "" {
@@ -123,6 +147,7 @@ func (g *graphStore) outgoing(ctx context.Context, from string) ([]string, error
 		}
 		cursor = next
 	}
+	sort.Strings(out) // deterministic BFS order
 	return out, nil
 }
 

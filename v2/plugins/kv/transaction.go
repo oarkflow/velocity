@@ -28,6 +28,6 @@ func (p *Plugin) PutStaged(ctx context.Context, tx api.CrossTx, key string, valu
 		return err
 	}
 	return tx.Stage(p.storageFor(ctx), []api.BatchOp{
-		{Entry: api.Entry{Key: []byte(key), Value: sealed}},
+		{Entry: api.Entry{Key: []byte(storageKey(key)), Value: sealed}},
 	})
 }

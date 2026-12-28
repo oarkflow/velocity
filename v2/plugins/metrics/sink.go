@@ -68,6 +68,30 @@ func New() *Sink {
 	}
 }
 
+func validMetricName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for i, c := range name {
+		if c == '_' || c == ':' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+func validLabelName(name string) bool {
+	if name == "" || len(name) > 64 || strings.HasPrefix(name, "__") {
+		return false
+	}
+	for i, c := range name {
+		if c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
 func canonicalLabels(labels map[string]string) string {
 	if len(labels) == 0 {
 		return ""
@@ -78,35 +102,61 @@ func canonicalLabels(labels map[string]string) string {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(labels[k])
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%d:%s=%d:%s;", len(k), k, len(labels[k]), labels[k])
 	}
 	return b.String()
 }
 
 func (s *Sink) family(name string, kind metricKind) *metricFamily {
+	if !validMetricName(name) {
+		// dummy family, never exposed under invalid name
+		return &metricFamily{kind: kind, buckets: s.histBkts, seriesBy: make(map[string]*series)}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, ok := s.families[name]
 	if !ok {
+		if len(s.families) >= 1000 {
+			return &metricFamily{kind: kind, buckets: s.histBkts, seriesBy: make(map[string]*series)}
+		}
 		f = &metricFamily{kind: kind, buckets: s.histBkts, seriesBy: make(map[string]*series)}
 		s.families[name] = f
+	}
+	if f.kind != kind {
+		return &metricFamily{kind: kind, buckets: s.histBkts, seriesBy: make(map[string]*series)}
 	}
 	return f
 }
 
 func (f *metricFamily) get(labels map[string]string) *series {
-	key := canonicalLabels(labels)
+	clean := make(map[string]string, len(labels))
+	for k, v := range labels {
+		if !validLabelName(k) || len(v) > 256 {
+			continue
+		}
+		clean[k] = v
+	}
+	if len(clean) > 16 {
+		// cardinality guard: drop excess labels deterministically
+		keys := make([]string, 0, len(clean))
+		for k := range clean {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys[16:] {
+			delete(clean, k)
+		}
+	}
+	key := canonicalLabels(clean)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	sr, ok := f.seriesBy[key]
 	if !ok {
-		sr = &series{labels: labels, bucketCounts: make([]uint64, len(f.buckets))}
+		if len(f.seriesBy) >= 10000 {
+			return &series{labels: clean, bucketCounts: make([]uint64, len(f.buckets))}
+		}
+		sr = &series{labels: clean, bucketCounts: make([]uint64, len(f.buckets))}
 		f.seriesBy[key] = sr
 	}
 	return sr
@@ -118,6 +168,9 @@ type counterHandle struct{ s *series }
 
 func (c counterHandle) Inc() { c.Add(1) }
 func (c counterHandle) Add(delta float64) {
+	if delta < 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return
+	}
 	c.s.mu.Lock()
 	c.s.value += delta
 	c.s.mu.Unlock()
@@ -132,6 +185,9 @@ func (s *Sink) Counter(name string, labels map[string]string) api.Counter {
 type gaugeHandle struct{ s *series }
 
 func (g gaugeHandle) Set(v float64) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return
+	}
 	g.s.mu.Lock()
 	g.s.value = v
 	g.s.mu.Unlock()
@@ -149,6 +205,9 @@ type histogramHandle struct {
 }
 
 func (h histogramHandle) Observe(v float64) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return
+	}
 	h.s.mu.Lock()
 	defer h.s.mu.Unlock()
 	h.s.sum += v
@@ -211,10 +270,8 @@ func (s *Sink) Expose() (body []byte, contentType string) {
 			case kindCounter, kindGauge:
 				fmt.Fprintf(&b, "%s%s %s\n", name, labelStr, formatFloat(sr.value))
 			case kindHistogram:
-				cumulative := uint64(0)
 				for i, ub := range f.buckets {
-					cumulative += sr.bucketCounts[i]
-					fmt.Fprintf(&b, "%s_bucket%s %d\n", name, mergeLabel(sr.labels, "le", formatFloat(ub)), cumulative)
+					fmt.Fprintf(&b, "%s_bucket%s %d\n", name, mergeLabel(sr.labels, "le", formatFloat(ub)), sr.bucketCounts[i])
 				}
 				fmt.Fprintf(&b, "%s_bucket%s %d\n", name, mergeLabel(sr.labels, "le", "+Inf"), sr.count)
 				fmt.Fprintf(&b, "%s_sum%s %s\n", name, labelStr, formatFloat(sr.sum))

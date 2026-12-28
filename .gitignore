@@ -4,3 +4,4 @@
 .gocache
 heap.prof
 *.test
+.DS_Store

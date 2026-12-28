@@ -1,6 +1,10 @@
 package api
 
-import "context"
+import (
+	"context"
+	"errors"
+	"time"
+)
 
 // ListService is a Redis-list-compatible ordered collection, backing
 // LPUSH/RPUSH/LPOP/RPOP/LRANGE/LLEN. Service name: "list".
@@ -66,4 +70,21 @@ type PubSubService interface {
 	// and release resources (mirroring api.Watchable's WatchHandle
 	// pattern already used elsewhere in this codebase).
 	Subscribe(ctx context.Context, channel string) (<-chan PubSubMessage, func(), error)
+}
+
+// ErrWrongType is returned when a structure operation targets a key that
+// already holds a different structure type (Redis WRONGTYPE).
+var ErrWrongType = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+// KeyspaceService is an OPTIONAL capability over the redisdata keyspace:
+// one type/TTL registry shared by list/set/hash/zset keys. Type returns
+// "none" for a missing key. Expire sets a TTL after which the whole
+// structure is deleted (checked lazily on access and by the plugin's
+// reaper); TTL returns -2 missing / -1 no expiry (Redis conventions).
+type KeyspaceService interface {
+	Type(ctx context.Context, key string) (string, error)
+	Expire(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	TTL(ctx context.Context, key string) (time.Duration, error)
+	DeleteKey(ctx context.Context, key string) (bool, error)
+	ExistsKey(ctx context.Context, key string) (bool, error)
 }

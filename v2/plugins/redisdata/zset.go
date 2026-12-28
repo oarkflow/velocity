@@ -34,12 +34,12 @@ import (
 // zsetMu (see plugin.go) makes ZAdd's read-old-score-then-write sequence
 // atomic across concurrent callers on any key in this plugin instance.
 
-func zsetLookupKey(key, member string) []byte {
-	return []byte("redisdata/zset/" + key + "/lookup/" + member)
+func zsetLookupKey(ctx context.Context, key string, member []byte) []byte {
+	return append([]byte(structPrefix(ctx, "zset", key)+"lookup/"), escapeBytes(member)...)
 }
 
-func zsetByScorePrefix(key string) []byte {
-	return []byte("redisdata/zset/" + key + "/byscore/")
+func zsetByScorePrefix(ctx context.Context, key string) []byte {
+	return []byte(structPrefix(ctx, "zset", key) + "byscore/")
 }
 
 // sortableFloatBytes maps a float64 to an 8-byte big-endian sequence whose
@@ -60,14 +60,13 @@ func sortableFloatBytes(f float64) []byte {
 	return b
 }
 
-func zsetByScoreKey(key string, score float64, member []byte) []byte {
-	prefix := zsetByScorePrefix(key)
-	out := make([]byte, 0, len(prefix)+8+4+len(member))
+// byscore key: prefix + sortable score + raw member. Equal scores order
+// lexicographically by member (Redis tie-break) — no length prefix.
+func zsetByScoreKey(ctx context.Context, key string, score float64, member []byte) []byte {
+	prefix := zsetByScorePrefix(ctx, key)
+	out := make([]byte, 0, len(prefix)+8+len(member))
 	out = append(out, prefix...)
 	out = append(out, sortableFloatBytes(score)...)
-	lenBuf := make([]byte, 4)
-	binary.BigEndian.PutUint32(lenBuf, uint32(len(member)))
-	out = append(out, lenBuf...)
 	out = append(out, member...)
 	return out
 }
@@ -90,24 +89,29 @@ func decodeScore(v []byte) (float64, error) {
 // stored under.
 func extractMemberFromByScoreKey(full []byte, prefix []byte) ([]byte, error) {
 	rest := full[len(prefix):]
-	if len(rest) < 8+4 {
+	if len(rest) < 8 {
 		return nil, fmt.Errorf("redisdata: corrupt zset byscore key (too short)")
 	}
-	memberLen := binary.BigEndian.Uint32(rest[8:12])
-	rest = rest[12:]
-	if uint32(len(rest)) != memberLen {
-		return nil, fmt.Errorf("redisdata: corrupt zset byscore key (length mismatch)")
-	}
-	member := make([]byte, len(rest))
-	copy(member, rest)
+	member := make([]byte, len(rest)-8)
+	copy(member, rest[8:])
 	return member, nil
 }
 
 func (p *Plugin) ZAdd(ctx context.Context, key string, score float64, member []byte) error {
-	p.zsetMu.Lock()
-	defer p.zsetMu.Unlock()
-
-	lookupKey := zsetLookupKey(key, string(member))
+	if math.IsNaN(score) {
+		return fmt.Errorf("redisdata: ZADD score must not be NaN")
+	}
+	if score == 0 {
+		score = 0 // normalize -0 to +0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, exists, err := p.checkTypeLocked(ctx, key, "zset")
+	if err != nil {
+		return err
+	}
+	lookupKey := zsetLookupKey(ctx, key, member)
+	var ops []api.BatchOp
 	if old, ok, err := p.storage.Get(ctx, lookupKey); err != nil {
 		return err
 	} else if ok {
@@ -115,23 +119,27 @@ func (p *Plugin) ZAdd(ctx context.Context, key string, score float64, member []b
 		if err != nil {
 			return err
 		}
-		if oldScore == score {
-			// No change; still ensure the entry is present (idempotent).
-			return p.storage.Put(ctx, api.Entry{Key: lookupKey, Value: encodeScore(score)})
-		}
-		if err := p.storage.Delete(ctx, zsetByScoreKey(key, oldScore, member)); err != nil {
-			return err
+		if oldScore != score {
+			ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: zsetByScoreKey(ctx, key, oldScore, member)}})
 		}
 	}
-
-	if err := p.storage.Put(ctx, api.Entry{Key: lookupKey, Value: encodeScore(score)}); err != nil {
-		return err
+	ops = append(ops,
+		api.BatchOp{Entry: api.Entry{Key: lookupKey, Value: encodeScore(score)}},
+		api.BatchOp{Entry: api.Entry{Key: zsetByScoreKey(ctx, key, score, member), Value: encodeScore(score)}},
+	)
+	if !exists {
+		ops = append(ops, registryOp(ctx, key, "zset", 0))
 	}
-	return p.storage.Put(ctx, api.Entry{Key: zsetByScoreKey(key, score, member), Value: encodeScore(score)})
+	return p.storage.Batch(ctx, ops)
 }
 
 func (p *Plugin) ZScore(ctx context.Context, key string, member []byte) (float64, bool, error) {
-	v, ok, err := p.storage.Get(ctx, zsetLookupKey(key, string(member)))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "zset"); err != nil {
+		return 0, false, err
+	}
+	v, ok, err := p.storage.Get(ctx, zsetLookupKey(ctx, key, member))
 	if err != nil || !ok {
 		return 0, ok, err
 	}
@@ -140,10 +148,12 @@ func (p *Plugin) ZScore(ctx context.Context, key string, member []byte) (float64
 }
 
 func (p *Plugin) ZRem(ctx context.Context, key string, member []byte) error {
-	p.zsetMu.Lock()
-	defer p.zsetMu.Unlock()
-
-	lookupKey := zsetLookupKey(key, string(member))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "zset"); err != nil {
+		return err
+	}
+	lookupKey := zsetLookupKey(ctx, key, member)
 	v, ok, err := p.storage.Get(ctx, lookupKey)
 	if err != nil {
 		return err
@@ -155,14 +165,25 @@ func (p *Plugin) ZRem(ctx context.Context, key string, member []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := p.storage.Delete(ctx, lookupKey); err != nil {
-		return err
+	ops := []api.BatchOp{
+		{Delete: true, Entry: api.Entry{Key: lookupKey}},
+		{Delete: true, Entry: api.Entry{Key: zsetByScoreKey(ctx, key, score, member)}},
 	}
-	return p.storage.Delete(ctx, zsetByScoreKey(key, score, member))
+	if n, err := p.countPrefix(ctx, zsetByScorePrefix(ctx, key)); err != nil {
+		return err
+	} else if n == 1 {
+		ops = append(ops, registryDeleteOp(ctx, key))
+	}
+	return p.storage.Batch(ctx, ops)
 }
 
 func (p *Plugin) ZCard(ctx context.Context, key string) (int64, error) {
-	it, err := p.storage.Scan(ctx, zsetByScorePrefix(key))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "zset"); err != nil {
+		return 0, err
+	}
+	it, err := p.storage.Scan(ctx, zsetByScorePrefix(ctx, key))
 	if err != nil {
 		return 0, err
 	}
@@ -177,7 +198,12 @@ func (p *Plugin) ZCard(ctx context.Context, key string) (int64, error) {
 // ZRange follows Redis semantics: ascending score order, 0-based
 // inclusive start/stop, negative indices count from the end.
 func (p *Plugin) ZRange(ctx context.Context, key string, start, stop int64) ([][]byte, error) {
-	prefix := zsetByScorePrefix(key)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "zset"); err != nil {
+		return nil, err
+	}
+	prefix := zsetByScorePrefix(ctx, key)
 	it, err := p.storage.Scan(ctx, prefix)
 	if err != nil {
 		return nil, err

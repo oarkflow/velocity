@@ -7,6 +7,7 @@ package configio
 
 import (
 	"context"
+	"errors"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
@@ -70,6 +71,9 @@ func (p *Plugin) scanAll(ctx context.Context, prefix string) (map[string][]byte,
 			return nil, err
 		}
 		for k, v := range items {
+			if len(all) >= 100000 {
+				return nil, errTooManyKeys
+			}
 			all[k] = v
 		}
 		if next == "" {
@@ -84,3 +88,5 @@ var (
 	_ api.Plugin          = (*Plugin)(nil)
 	_ api.ConfigIOService = (*Plugin)(nil)
 )
+
+var errTooManyKeys = errors.New("configio: too many keys (max 100000)")

@@ -188,10 +188,10 @@ func TestListRulesPersistence(t *testing.T) {
 	bus := newSimpleBus()
 	p := newTestPlugin(t, bus)
 
-	if err := p.AddRule(context.Background(), api.NotificationRule{ID: "a", Topic: api.TopicKVPut, WebhookURL: "http://x", Enabled: true}); err != nil {
+	if err := p.AddRule(context.Background(), api.NotificationRule{ID: "a", Topic: api.TopicKVPut, WebhookURL: "https://x.example.com/hook", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.AddRule(context.Background(), api.NotificationRule{ID: "b", Topic: api.TopicObjectDelete, WebhookURL: "http://y", Enabled: false}); err != nil {
+	if err := p.AddRule(context.Background(), api.NotificationRule{ID: "b", Topic: api.TopicObjectDelete, WebhookURL: "https://y.example.com/hook", Enabled: false}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -215,7 +215,7 @@ func TestListRulesPersistence(t *testing.T) {
 	if err := p2.loadRules(context.Background()); err != nil {
 		t.Fatalf("loadRules: %v", err)
 	}
-	if len(p2.rules) != 1 || p2.rules["b"].WebhookURL != "http://y" {
+	if len(p2.rules) != 1 || p2.rules["b"].WebhookURL != "https://y.example.com/hook" {
 		t.Fatalf("persisted rules did not round-trip: %+v", p2.rules)
 	}
 }

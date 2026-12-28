@@ -132,7 +132,9 @@ func (b *bufferKV) GetInto(ctx context.Context, key string, buf []byte) ([]byte,
 // "user*" entry.
 func rangeDML() []string {
 	return []string{
-		"CREATE TABLE bench (id INT PRIMARY KEY, age INT, name TEXT, city TEXT)",
+		"CREATE TABLE bench (id INT PRIMARY KEY, age REAL, name TEXT, city TEXT)",
+		"CREATE INDEX idx_bench_age ON bench(age)",
+		"CREATE INDEX idx_bench_name ON bench(name)",
 		"INSERT INTO bench (id, age, name, city) VALUES (1, 50, 'user-1', 'praha')",
 		"INSERT INTO bench (id, age, name, city) VALUES (2, 49, 'user', 'brno')",
 		"INSERT INTO bench (id, age, name, city) VALUES (3, 51, 'user-10', 'ostrava')",

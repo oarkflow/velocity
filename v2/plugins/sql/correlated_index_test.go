@@ -53,6 +53,7 @@ func TestCorrelatedIndex_MatchesFullScanUnderMixedWrites(t *testing.T) {
 	}
 	must(`CREATE TABLE orders (id INT PRIMARY KEY, customer TEXT)`)
 	must(`CREATE TABLE items (id INT PRIMARY KEY, order_id INT, sku TEXT)`)
+	must(`CREATE INDEX idx_items_order ON items(order_id)`)
 
 	// 30 orders; items with duplicate order_id values (multiple items per
 	// order) so a bucket holds more than one PK.
@@ -156,6 +157,9 @@ func BenchmarkCorrelatedExists(b *testing.B) {
 		b.Fatal(err)
 	}
 	if _, err := e.Exec(ctx, `CREATE TABLE items (id INT PRIMARY KEY, order_id INT, sku TEXT)`); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := e.Exec(ctx, `CREATE INDEX idx_items_order ON items(order_id)`); err != nil {
 		b.Fatal(err)
 	}
 	// 800 rows is enough to make the O(n*m) unindexed path's cost clearly

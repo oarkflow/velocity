@@ -54,10 +54,9 @@ func TestStdDriver_RoundTrip(t *testing.T) {
 		t.Fatalf("expected exactly one row for id=1")
 	}
 
-	// LastInsertId is documented as unsupported — confirm it fails clearly
-	// rather than silently returning 0 as if it were meaningful.
-	if _, err := res.LastInsertId(); err == nil {
-		t.Fatalf("expected LastInsertId to return an error (documented as unsupported)")
+	// LastInsertId is supported in v2.1.
+	if id, err := res.LastInsertId(); err != nil || id != 1 {
+		t.Fatalf("LastInsertId = (%d, %v), want (1, nil)", id, err)
 	}
 }
 

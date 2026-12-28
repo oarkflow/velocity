@@ -32,16 +32,18 @@ import (
 // lists would want to shard this by key, documented as a known
 // concurrency-granularity tradeoff, not a correctness gap.
 
-func listMetaKey(key string) []byte { return []byte("redisdata/list/" + key + "/meta") }
+func listMetaKey(ctx context.Context, key string) []byte {
+	return []byte(structPrefix(ctx, "list", key) + "meta")
+}
 
-func listElemKey(key string, idx int64) []byte {
-	return []byte("redisdata/list/" + key + "/elem/" + strconv.FormatInt(idx, 10))
+func listElemKey(ctx context.Context, key string, idx int64) []byte {
+	return []byte(structPrefix(ctx, "list", key) + "elem/" + strconv.FormatInt(idx, 10))
 }
 
 // loadListMeta returns (head, tail, exists). A non-existent meta key means
 // an empty list; by convention we report head=0, tail=-1 (length 0).
 func (p *Plugin) loadListMeta(ctx context.Context, key string) (head, tail int64, err error) {
-	v, ok, err := p.storage.Get(ctx, listMetaKey(key))
+	v, ok, err := p.storage.Get(ctx, listMetaKey(ctx, key))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -63,64 +65,78 @@ func (p *Plugin) loadListMeta(ctx context.Context, key string) (head, tail int64
 	return head, tail, nil
 }
 
-func (p *Plugin) saveListMeta(ctx context.Context, key string, head, tail int64) error {
+func listMetaOp(ctx context.Context, key string, head, tail int64) api.BatchOp {
 	if head > tail {
-		// Empty: remove the meta key entirely rather than persist an
-		// empty-but-present marker, so an untouched/fully-drained list
-		// looks identical to one that was never created.
-		return p.storage.Delete(ctx, listMetaKey(key))
+		return api.BatchOp{Delete: true, Entry: api.Entry{Key: listMetaKey(ctx, key)}}
 	}
 	v := strconv.FormatInt(head, 10) + ":" + strconv.FormatInt(tail, 10)
-	return p.storage.Put(ctx, api.Entry{Key: listMetaKey(key), Value: []byte(v)})
+	return api.BatchOp{Entry: api.Entry{Key: listMetaKey(ctx, key), Value: []byte(v)}}
 }
 
 func (p *Plugin) LPush(ctx context.Context, key string, values ...[]byte) (int64, error) {
-	p.listMu.Lock()
-	defer p.listMu.Unlock()
-
+	if len(values) == 0 {
+		return 0, fmt.Errorf("redisdata: LPUSH requires at least one value")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, exists, err := p.checkTypeLocked(ctx, key, "list")
+	if err != nil {
+		return 0, err
+	}
 	head, tail, err := p.loadListMeta(ctx, key)
 	if err != nil {
 		return 0, err
 	}
-	// Redis LPUSH k v1 v2 v3 ends with v3 as the new head, v2 next, v1
-	// next, then the old head — i.e. each successive value is pushed to
-	// the (now further left) head in turn.
+	var ops []api.BatchOp
 	for _, v := range values {
 		head--
-		if err := p.storage.Put(ctx, api.Entry{Key: listElemKey(key, head), Value: v}); err != nil {
-			return 0, err
-		}
+		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: listElemKey(ctx, key, head), Value: v}})
 	}
-	if err := p.saveListMeta(ctx, key, head, tail); err != nil {
+	ops = append(ops, listMetaOp(ctx, key, head, tail))
+	if !exists {
+		ops = append(ops, registryOp(ctx, key, "list", 0))
+	}
+	if err := p.storage.Batch(ctx, ops); err != nil {
 		return 0, err
 	}
 	return tail - head + 1, nil
 }
 
 func (p *Plugin) RPush(ctx context.Context, key string, values ...[]byte) (int64, error) {
-	p.listMu.Lock()
-	defer p.listMu.Unlock()
-
+	if len(values) == 0 {
+		return 0, fmt.Errorf("redisdata: RPUSH requires at least one value")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, exists, err := p.checkTypeLocked(ctx, key, "list")
+	if err != nil {
+		return 0, err
+	}
 	head, tail, err := p.loadListMeta(ctx, key)
 	if err != nil {
 		return 0, err
 	}
+	var ops []api.BatchOp
 	for _, v := range values {
 		tail++
-		if err := p.storage.Put(ctx, api.Entry{Key: listElemKey(key, tail), Value: v}); err != nil {
-			return 0, err
-		}
+		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: listElemKey(ctx, key, tail), Value: v}})
 	}
-	if err := p.saveListMeta(ctx, key, head, tail); err != nil {
+	ops = append(ops, listMetaOp(ctx, key, head, tail))
+	if !exists {
+		ops = append(ops, registryOp(ctx, key, "list", 0))
+	}
+	if err := p.storage.Batch(ctx, ops); err != nil {
 		return 0, err
 	}
 	return tail - head + 1, nil
 }
 
 func (p *Plugin) LPop(ctx context.Context, key string) ([]byte, bool, error) {
-	p.listMu.Lock()
-	defer p.listMu.Unlock()
-
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "list"); err != nil {
+		return nil, false, err
+	}
 	head, tail, err := p.loadListMeta(ctx, key)
 	if err != nil {
 		return nil, false, err
@@ -128,27 +144,31 @@ func (p *Plugin) LPop(ctx context.Context, key string) ([]byte, bool, error) {
 	if head > tail {
 		return nil, false, nil
 	}
-	v, ok, err := p.storage.Get(ctx, listElemKey(key, head))
+	v, ok, err := p.storage.Get(ctx, listElemKey(ctx, key, head))
 	if err != nil {
 		return nil, false, err
 	}
 	if !ok {
 		return nil, false, fmt.Errorf("redisdata: list %q meta/element inconsistency at head %d", key, head)
 	}
-	if err := p.storage.Delete(ctx, listElemKey(key, head)); err != nil {
-		return nil, false, err
-	}
+	ops := []api.BatchOp{{Delete: true, Entry: api.Entry{Key: listElemKey(ctx, key, head)}}}
 	head++
-	if err := p.saveListMeta(ctx, key, head, tail); err != nil {
+	ops = append(ops, listMetaOp(ctx, key, head, tail))
+	if head > tail {
+		ops = append(ops, registryDeleteOp(ctx, key))
+	}
+	if err := p.storage.Batch(ctx, ops); err != nil {
 		return nil, false, err
 	}
 	return v, true, nil
 }
 
 func (p *Plugin) RPop(ctx context.Context, key string) ([]byte, bool, error) {
-	p.listMu.Lock()
-	defer p.listMu.Unlock()
-
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "list"); err != nil {
+		return nil, false, err
+	}
 	head, tail, err := p.loadListMeta(ctx, key)
 	if err != nil {
 		return nil, false, err
@@ -156,26 +176,31 @@ func (p *Plugin) RPop(ctx context.Context, key string) ([]byte, bool, error) {
 	if head > tail {
 		return nil, false, nil
 	}
-	v, ok, err := p.storage.Get(ctx, listElemKey(key, tail))
+	v, ok, err := p.storage.Get(ctx, listElemKey(ctx, key, tail))
 	if err != nil {
 		return nil, false, err
 	}
 	if !ok {
 		return nil, false, fmt.Errorf("redisdata: list %q meta/element inconsistency at tail %d", key, tail)
 	}
-	if err := p.storage.Delete(ctx, listElemKey(key, tail)); err != nil {
-		return nil, false, err
-	}
+	ops := []api.BatchOp{{Delete: true, Entry: api.Entry{Key: listElemKey(ctx, key, tail)}}}
 	tail--
-	if err := p.saveListMeta(ctx, key, head, tail); err != nil {
+	ops = append(ops, listMetaOp(ctx, key, head, tail))
+	if head > tail {
+		ops = append(ops, registryDeleteOp(ctx, key))
+	}
+	if err := p.storage.Batch(ctx, ops); err != nil {
 		return nil, false, err
 	}
 	return v, true, nil
 }
 
 func (p *Plugin) LLen(ctx context.Context, key string) (int64, error) {
-	p.listMu.Lock()
-	defer p.listMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "list"); err != nil {
+		return 0, err
+	}
 	head, tail, err := p.loadListMeta(ctx, key)
 	if err != nil {
 		return 0, err
@@ -191,9 +216,12 @@ func (p *Plugin) LLen(ctx context.Context, key string) (int64, error) {
 // indices are clamped rather than erroring, and an empty or fully
 // out-of-range request returns an empty (non-nil) slice.
 func (p *Plugin) LRange(ctx context.Context, key string, start, stop int64) ([][]byte, error) {
-	p.listMu.Lock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "list"); err != nil {
+		return nil, err
+	}
 	head, tail, err := p.loadListMeta(ctx, key)
-	p.listMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +251,7 @@ func (p *Plugin) LRange(ctx context.Context, key string, start, stop int64) ([][
 
 	out := make([][]byte, 0, stop-start+1)
 	for i := head + start; i <= head+stop; i++ {
-		v, ok, err := p.storage.Get(ctx, listElemKey(key, i))
+		v, ok, err := p.storage.Get(ctx, listElemKey(ctx, key, i))
 		if err != nil {
 			return nil, err
 		}

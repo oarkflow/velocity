@@ -105,10 +105,15 @@ type Plugin struct {
 	// string attached to the issued session — see loadRoleMappings.
 	roleMappings map[string]string
 
-	events  api.EventBus
-	log     api.Logger
-	stopCh  chan struct{}
-	started bool
+	events            api.EventBus
+	log               api.Logger
+	stopCh            chan struct{}
+	started           bool
+	inited            bool
+	allowDirect       bool
+	trustedRoles      map[string]bool
+	trustedPrincipals map[string]bool
+	allowedPolicies   map[string]bool
 }
 
 // NewWithDeps constructs an auth-sts plugin that, if the named plugins are
@@ -160,8 +165,35 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 		p.ldap = auth
 	}
 
-	p.roleMappings = loadRoleMappings(k.Config().Scoped(PluginName).Raw())
-
+	raw := k.Config().Scoped(PluginName).Raw()
+	p.roleMappings = loadRoleMappings(raw)
+	p.allowDirect = k.Config().Scoped(PluginName).Bool("allow_direct_assume_role", false)
+	p.trustedRoles = stringSet(raw["trusted_role_arns"])
+	p.trustedPrincipals = stringSet(raw["trusted_principals"])
+	p.allowedPolicies = stringSet(raw["allowed_policy_arns"])
+	for _, arn := range p.roleMappings {
+		p.allowedPolicies[arn] = true
+	}
+	// trusted_roles: {roleARN: {principals:[...], policy_arns:[...]}} or {roleARN:[principals]}
+	if tr, ok := raw["trusted_roles"].(map[string]any); ok {
+		for role, v := range tr {
+			p.trustedRoles[role] = true
+			switch vv := v.(type) {
+			case map[string]any:
+				for x := range stringSet(vv["principals"]) {
+					p.trustedPrincipals[x] = true
+				}
+				for x := range stringSet(vv["policy_arns"]) {
+					p.allowedPolicies[x] = true
+				}
+			default:
+				for x := range stringSet(v) {
+					p.trustedPrincipals[x] = true
+				}
+			}
+		}
+	}
+	p.inited = true
 	return k.Registry().Provide(ServiceName, p)
 }
 
@@ -172,9 +204,32 @@ func (p *Plugin) Start(ctx context.Context) error {
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
-	close(p.stopCh)
+	if p.started {
+		close(p.stopCh)
+		p.stopCh = make(chan struct{})
+	}
 	p.started = false
 	return nil
+}
+func stringSet(v any) map[string]bool {
+	out := map[string]bool{}
+	switch vv := v.(type) {
+	case []string:
+		for _, x := range vv {
+			out[x] = true
+		}
+	case []any:
+		for _, x := range vv {
+			if s, ok := x.(string); ok {
+				out[s] = true
+			}
+		}
+	case string:
+		if vv != "" {
+			out[vv] = true
+		}
+	}
+	return out
 }
 
 func (p *Plugin) Health() api.Health {
@@ -242,6 +297,7 @@ func clampDuration(seconds int) time.Duration {
 	if d < 15*time.Minute {
 		d = 15 * time.Minute
 	}
+	// negative handled by caller rejection
 	if d > 12*time.Hour {
 		d = 12 * time.Hour
 	}
@@ -283,6 +339,15 @@ func generateSecureToken(length int) (string, error) {
 // used to establish UserID; otherwise req.UserID must already be set by
 // the caller (a "direct" assume-role, mirroring v1's AssumeRole).
 func (p *Plugin) AssumeRole(ctx context.Context, req AssumeRoleRequest) (*AssumeRoleResult, error) {
+	if !p.inited {
+		return nil, fmt.Errorf("sts: not initialized")
+	}
+	if req.DurationSeconds < 0 {
+		return nil, fmt.Errorf("sts: DurationSeconds must not be negative")
+	}
+	if req.DurationSeconds > 12*3600 {
+		return nil, fmt.Errorf("sts: DurationSeconds exceeds 12h maximum")
+	}
 	if req.RoleARN == "" {
 		return nil, fmt.Errorf("sts: RoleARN is required")
 	}
@@ -332,6 +397,48 @@ func (p *Plugin) AssumeRole(ctx context.Context, req AssumeRoleRequest) (*Assume
 		}
 	}
 
+	// --- trust check (fail closed) ---
+	federated := req.OIDCIDToken != "" || req.LDAPUser != ""
+	if !federated && !p.allowDirect {
+		// Direct assume only for an already-authenticated principal matching UserID (or admin),
+		// and only if that principal/role is trusted below.
+		principal, ok := api.PrincipalFromContext(ctx)
+		if !ok {
+			return nil, fmt.Errorf("sts: direct AssumeRole refused: no authenticated principal and allow_direct_assume_role is false")
+		}
+		isAdmin := false
+		for _, r := range principal.Roles {
+			if r == "admin" {
+				isAdmin = true
+			}
+		}
+		if principal.Subject != userID && !isAdmin {
+			return nil, fmt.Errorf("sts: authenticated principal %q cannot assume role for %q", principal.Subject, userID)
+		}
+		federatedRoles = append(federatedRoles, principal.Roles...)
+	}
+	if len(p.trustedRoles) == 0 {
+		return nil, fmt.Errorf("sts: no trusted roles configured (set trusted_role_arns/trusted_roles); refusing AssumeRole")
+	}
+	if !p.trustedRoles[req.RoleARN] {
+		return nil, fmt.Errorf("sts: role %q is not in trusted roles", req.RoleARN)
+	}
+	if len(p.trustedPrincipals) > 0 {
+		ok := p.trustedPrincipals[userID]
+		for _, r := range federatedRoles {
+			if p.trustedPrincipals[r] {
+				ok = true
+			}
+		}
+		if !ok {
+			return nil, fmt.Errorf("sts: principal %q is not trusted for role %q", userID, req.RoleARN)
+		}
+	}
+	for _, arn := range req.PolicyARNs {
+		if !p.allowedPolicies[arn] {
+			return nil, fmt.Errorf("sts: policy %q is not in allowed_policy_arns/role_mappings", arn)
+		}
+	}
 	duration := clampDuration(req.DurationSeconds)
 	creds, err := generateCredentials(duration)
 	if err != nil {
@@ -390,6 +497,9 @@ func (p *Plugin) RevokeSession(token string) error {
 // Authenticate validates an STS session token (credential must be the raw
 // session token string) and returns the Principal it was issued for.
 func (p *Plugin) Authenticate(ctx context.Context, credential any) (api.Principal, error) {
+	if !p.inited {
+		return api.Principal{}, fmt.Errorf("sts: not initialized")
+	}
 	token, ok := credential.(string)
 	if !ok {
 		return api.Principal{}, fmt.Errorf("auth-sts: credential must be a session token string, got %T", credential)

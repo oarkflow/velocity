@@ -131,3 +131,203 @@ type Logger interface {
 	Warn(msg string, kv ...any)
 	Error(msg string, kv ...any)
 }
+
+// ---------------------------------------------------------------------------
+// Plugin descriptors, self-registration, config schemas, typed registry
+// (v2.1.0 kernel contract).
+//
+// A Descriptor is the static, declarative half of a plugin: identity,
+// version/API compatibility, dependency and service declarations (the
+// capability grant the kernel enforces on the facade handed to Init),
+// and the config schema the kernel validates the manifest against
+// before Init runs. Plugins may expose one by implementing
+// DescriptorProvider, or a package may self-register one (with a
+// Factory) from init() via kernel.RegisterDescriptor so that a plain
+// blank import is enough to make the plugin available to a
+// registry-booted kernel — no central list to edit.
+// ---------------------------------------------------------------------------
+
+// PluginAPIVersion is the plugin/kernel contract version this build of
+// package api implements. A Descriptor whose APIVersion has a different
+// major component is refused at boot with a clear error instead of
+// failing obscurely at runtime. An empty Descriptor.APIVersion means
+// "built against the current API" and is accepted.
+const PluginAPIVersion = "2.1"
+
+// PluginFactory constructs a fresh, uninitialised plugin instance.
+// enabled is the manifest's enabled set (canonical plugin names), so a
+// factory whose constructor needs a dependency *name* that depends on
+// the manifest (e.g. which storage backend is enabled) can resolve it;
+// most factories ignore it. Factories must be side-effect free:
+// construction must not open files, listeners, or goroutines — that is
+// Init/Start's job — because the kernel may construct a candidate
+// instance during reload validation and then discard it.
+type PluginFactory func(enabled map[string]bool) (Plugin, error)
+
+// ServiceDescriptor declares one service a plugin provides.
+type ServiceDescriptor struct {
+	Name string
+	// Version is the service interface version (semver-ish "x.y[.z]").
+	// Empty means the plugin's own Version().
+	Version string
+}
+
+// Descriptor declares a plugin to the kernel. Name is the canonical
+// plugin name (must equal Plugin.Name()); Aliases are additional
+// manifest names that resolve to it (e.g. manifest "auth-mfa" for the
+// plugin whose Name() is "mfa").
+type Descriptor struct {
+	Name        string
+	Version     string // must match Plugin.Version() when both are set
+	APIVersion  string // see PluginAPIVersion; empty = current
+	Description string
+	Aliases     []string
+
+	// Dependencies / OptionalDependencies mirror the Plugin methods of
+	// the same name. Entries may name a plugin (canonical or alias) or
+	// a service another plugin provides (e.g. "crypto"); the kernel
+	// resolves service entries to the providing plugin for ordering.
+	// When a Descriptor is registered, these are used for ordering and
+	// reload-affected computation before/without constructing the
+	// plugin; the constructed instance's own methods win when they
+	// disagree (constructor-injected dependency names).
+	Dependencies         []string
+	OptionalDependencies []string
+
+	// Provides lists the services this plugin registers. The kernel
+	// refuses Provide calls for undeclared services when Provides is
+	// non-empty, and uses it to resolve service-named dependencies and
+	// plugin-named lookups.
+	Provides []ServiceDescriptor
+
+	// RequiresServices / OptionalServices are the capability grant:
+	// the only services (beyond its own Provides and services of its
+	// declared dependency plugins) this plugin may Lookup through its
+	// facade. OptionalServices additionally mark the providing plugin
+	// as an optional dependency for ordering/reload-rebinding.
+	RequiresServices []string
+	OptionalServices []string
+
+	// Capabilities are free-form capability strings the plugin
+	// declares (e.g. "operation.dispatch"), surfaced for conformance
+	// tooling; the kernel does not interpret them.
+	Capabilities []string
+
+	// ConfigSchema, when non-nil, is validated against the manifest
+	// config before Init: unknown keys and wrong-typed values are
+	// boot/reload errors, never silent defaults.
+	ConfigSchema *ConfigSchema
+
+	// Factory constructs instances for registry boot/reload. May be
+	// nil for descriptors that only annotate an instance supplied
+	// directly to Kernel.Boot.
+	Factory PluginFactory
+}
+
+// DescriptorProvider is implemented by plugins that carry their own
+// descriptor. It takes precedence over a registered descriptor's
+// declarative fields (the registered Factory is kept).
+type DescriptorProvider interface {
+	Plugin
+	Descriptor() Descriptor
+}
+
+// ConfigFieldType is the declared type of one config key.
+type ConfigFieldType string
+
+const (
+	ConfigString   ConfigFieldType = "string"
+	ConfigInt      ConfigFieldType = "int"
+	ConfigFloat    ConfigFieldType = "float"
+	ConfigBool     ConfigFieldType = "bool"
+	ConfigDuration ConfigFieldType = "duration"
+	ConfigList     ConfigFieldType = "list"
+	ConfigMap      ConfigFieldType = "map"
+	ConfigAny      ConfigFieldType = "any"
+)
+
+// ConfigField declares one accepted config key.
+type ConfigField struct {
+	Type        ConfigFieldType
+	Required    bool
+	Description string
+}
+
+// ConfigSchema declares the config keys a plugin accepts. Keys
+// starting with "_" (e.g. "_notes" in the shipped manifests) are
+// always allowed as operator annotations and are not validated.
+type ConfigSchema struct {
+	Fields map[string]ConfigField
+	// AllowUnknown disables the unknown-key error (type checks for
+	// declared fields still apply). Default false: strict.
+	AllowUnknown bool
+}
+
+// ConfigSchemaProvider is the typed config-schema contribution point.
+// The kernel also accepts the looser shape
+// ConfigSchema() map[string]any (key -> type name string such as
+// "int"/"float"/"string"/"bool"/"duration", or an example value whose
+// type is inferred) for plugins written against that convention.
+type ConfigSchemaProvider interface {
+	Plugin
+	ConfigSchema() *ConfigSchema
+}
+
+// ServiceEntry is one provided service in the multi-provider registry.
+type ServiceEntry struct {
+	Name     string
+	Version  string
+	Provider string // plugin Name() that provided it ("" = host)
+	Service  any
+}
+
+// MultiProviderRegistry is the typed, versioned, multi-provider
+// extension of Registry implemented by the kernel. The plain Registry
+// interface is unchanged so existing plugins/stubs keep working;
+// plugins that want versioning or multiple providers per service name
+// type-assert to this interface.
+//
+// Provide (from Registry) registers the single primary provider for a
+// name and errors on collision, as before. ProvideVersioned registers
+// an additional provider under the same name (multi-provider);
+// Lookup returns the primary (first) provider, LookupAll returns
+// every provider, and LookupVersion returns the highest-versioned
+// provider satisfying a constraint of the form "x", "x.y", "x.y.z"
+// (exact prefix) or ">=x.y.z".
+type MultiProviderRegistry interface {
+	Registry
+	ProvideVersioned(name, version string, svc any) error
+	LookupAll(name string) []ServiceEntry
+	LookupVersion(name, constraint string) (any, bool)
+}
+
+// LookupAs is the typed convenience over Registry.Lookup: it returns
+// the service registered under name asserted to T.
+func LookupAs[T any](reg Registry, name string) (T, bool) {
+	var zero T
+	svc, ok := reg.Lookup(name)
+	if !ok {
+		return zero, false
+	}
+	typed, ok := svc.(T)
+	return typed, ok
+}
+
+// LookupAllAs returns every provider of name that implements T, via
+// MultiProviderRegistry when available (falling back to the single
+// Lookup result for plain registries).
+func LookupAllAs[T any](reg Registry, name string) []T {
+	if multi, ok := reg.(MultiProviderRegistry); ok {
+		var out []T
+		for _, e := range multi.LookupAll(name) {
+			if typed, ok := e.Service.(T); ok {
+				out = append(out, typed)
+			}
+		}
+		return out
+	}
+	if typed, ok := LookupAs[T](reg, name); ok {
+		return []T{typed}
+	}
+	return nil
+}

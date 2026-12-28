@@ -13,10 +13,13 @@
 package s3auth
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -95,20 +98,41 @@ func ParsePresignedURL(query url.Values) (*Parsed, error) {
 	}, nil
 }
 
-// Verify checks an incoming request's SigV4 signature (Authorization
-// header or presigned URL query parameters) against accessKey/secretKey.
-// It returns an error naming exactly what failed: missing auth, unknown
-// access key, expired presigned URL, or signature mismatch.
+type Options struct {
+	Region       string // if set, credential scope region must match
+	Service      string // default "s3"
+	Now          time.Time
+	MaxSkew      time.Duration // default 5m
+	MaxBodyBytes int64         // default 256MiB
+}
+
 func Verify(r *http.Request, accessKey, secretKey string) error {
+	return VerifyWithOptions(r, accessKey, secretKey, Options{})
+}
+func VerifyWithOptions(r *http.Request, accessKey, secretKey string, opts Options) error {
+	if accessKey == "" || secretKey == "" {
+		return fmt.Errorf("s3auth: credentials not configured")
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	skew := opts.MaxSkew
+	if skew <= 0 {
+		skew = 5 * time.Minute
+	}
+	service := opts.Service
+	if service == "" {
+		service = "s3"
+	}
 	var parsed *Parsed
 	var err error
-
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 		parsed, err = ParseAuthorization(authHeader)
 	} else if r.URL.Query().Get("X-Amz-Algorithm") != "" {
 		parsed, err = ParsePresignedURL(r.URL.Query())
 		if err == nil {
-			err = checkPresignedExpiry(r.URL.Query())
+			err = checkPresignedExpiryAt(r.URL.Query(), now)
 		}
 	} else {
 		return fmt.Errorf("s3auth: missing authentication")
@@ -116,56 +140,126 @@ func Verify(r *http.Request, accessKey, secretKey string) error {
 	if err != nil {
 		return err
 	}
-
-	if parsed.AccessKeyID != accessKey {
+	if subtle.ConstantTimeCompare([]byte(parsed.AccessKeyID), []byte(accessKey)) != 1 {
 		return fmt.Errorf("s3auth: unknown access key")
 	}
-
+	if parsed.Service != service {
+		return fmt.Errorf("s3auth: credential scope service %q != %q", parsed.Service, service)
+	}
+	if opts.Region != "" && parsed.Region != opts.Region {
+		return fmt.Errorf("s3auth: credential scope region mismatch")
+	}
+	if parsed.Region == "" {
+		return fmt.Errorf("s3auth: missing region in credential scope")
+	}
+	// signed headers must include host
+	hasHost := false
+	for _, h := range parsed.SignedHeaders {
+		if strings.EqualFold(h, "host") {
+			hasHost = true
+		}
+	}
+	if !hasHost {
+		return fmt.Errorf("s3auth: host must be a signed header")
+	}
 	amzDate := r.Header.Get("X-Amz-Date")
 	if amzDate == "" {
 		amzDate = r.URL.Query().Get("X-Amz-Date")
 	}
-	if amzDate == "" {
-		amzDate = r.Header.Get("Date")
+	var reqTime time.Time
+	if amzDate != "" {
+		reqTime, err = time.Parse("20060102T150405Z", amzDate)
+		if err != nil {
+			return fmt.Errorf("s3auth: invalid X-Amz-Date")
+		}
+	} else if d := r.Header.Get("Date"); d != "" {
+		reqTime, err = http.ParseTime(d)
+		if err != nil {
+			return fmt.Errorf("s3auth: invalid Date header")
+		}
+		amzDate = reqTime.UTC().Format("20060102T150405Z")
+	} else {
+		return fmt.Errorf("s3auth: missing X-Amz-Date/Date")
 	}
-
+	if parsed.Date != reqTime.UTC().Format("20060102") {
+		return fmt.Errorf("s3auth: credential scope date does not match request date")
+	}
+	if !parsed.IsPresigned {
+		if reqTime.Before(now.Add(-skew)) || reqTime.After(now.Add(skew)) {
+			return fmt.Errorf("s3auth: request timestamp outside allowed skew (replay protection)")
+		}
+	} else if reqTime.After(now.Add(skew)) {
+		return fmt.Errorf("s3auth: presigned URL dated in future")
+	}
+	// Body hash enforcement
+	maxBody := opts.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = 256 << 20
+	}
+	var body []byte
+	if r.Body != nil {
+		body, err = io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+		if err != nil {
+			return fmt.Errorf("s3auth: reading body: %w", err)
+		}
+		if int64(len(body)) > maxBody {
+			return fmt.Errorf("s3auth: body too large")
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+	}
+	actualHash := hashSHA256(body)
+	declared := r.Header.Get("X-Amz-Content-Sha256")
+	if declared == "" {
+		declared = r.URL.Query().Get("X-Amz-Content-Sha256")
+	}
+	switch {
+	case declared == "" || declared == "UNSIGNED-PAYLOAD":
+		if len(body) > 0 {
+			return fmt.Errorf("s3auth: unsigned payload with non-empty body refused; send X-Amz-Content-Sha256")
+		}
+	case strings.HasPrefix(declared, "STREAMING-"):
+		return fmt.Errorf("s3auth: streaming signed payload not supported")
+	default:
+		if subtle.ConstantTimeCompare([]byte(strings.ToLower(declared)), []byte(actualHash)) != 1 {
+			return fmt.Errorf("s3auth: payload hash does not match body")
+		}
+	}
 	dateStamp := parsed.Date
-	if dateStamp == "" && len(amzDate) >= 8 {
-		dateStamp = amzDate[:8]
-	}
-
 	canonicalRequest := buildCanonicalRequest(r, parsed)
 	credentialScope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, parsed.Region, parsed.Service)
 	stringToSign := fmt.Sprintf("%s\n%s\n%s\n%s", sigV4Algorithm, amzDate, credentialScope, hashSHA256([]byte(canonicalRequest)))
-
 	signingKey := computeSigningKey(secretKey, dateStamp, parsed.Region, parsed.Service)
 	expected := hmacSHA256Hex(signingKey, []byte(stringToSign))
-
-	if expected != parsed.Signature {
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(strings.ToLower(parsed.Signature))) != 1 {
 		return fmt.Errorf("s3auth: signature does not match")
 	}
 	return nil
 }
 
-func checkPresignedExpiry(query url.Values) error {
+func checkPresignedExpiry(query url.Values) error { return checkPresignedExpiryAt(query, time.Now()) }
+func checkPresignedExpiryAt(query url.Values, now time.Time) error {
 	amzDate := query.Get("X-Amz-Date")
 	expires := query.Get("X-Amz-Expires")
 	if amzDate == "" || expires == "" {
-		return nil
+		return fmt.Errorf("s3auth: presigned URL missing X-Amz-Date/X-Amz-Expires")
 	}
 	t, err := time.Parse("20060102T150405Z", amzDate)
 	if err != nil {
 		return fmt.Errorf("s3auth: invalid X-Amz-Date")
 	}
-	expSecs, _ := strconv.Atoi(expires)
-	if time.Now().After(t.Add(time.Duration(expSecs) * time.Second)) {
+	expSecs, err := strconv.Atoi(expires)
+	if err != nil || expSecs <= 0 || expSecs > 7*24*3600 {
+		return fmt.Errorf("s3auth: invalid X-Amz-Expires (1..604800)")
+	}
+	if now.After(t.Add(time.Duration(expSecs) * time.Second)) {
 		return fmt.Errorf("s3auth: presigned URL has expired")
 	}
 	return nil
 }
 
 func buildCanonicalRequest(r *http.Request, parsed *Parsed) string {
-	canonicalURI := r.URL.Path
+	canonicalURI := r.URL.EscapedPath()
 	if canonicalURI == "" {
 		canonicalURI = "/"
 	}
@@ -180,12 +274,17 @@ func buildCanonicalRequest(r *http.Request, parsed *Parsed) string {
 		if strings.EqualFold(header, "host") && value == "" {
 			value = r.Host
 		}
+		value = strings.Join(strings.Fields(value), " ")
 		canonicalHeaders.WriteString(strings.ToLower(header))
 		canonicalHeaders.WriteString(":")
 		canonicalHeaders.WriteString(strings.TrimSpace(value))
 		canonicalHeaders.WriteString("\n")
 	}
-	signedHeadersStr := strings.Join(parsed.SignedHeaders, ";")
+	lower := make([]string, len(signedHeaders))
+	for i, h := range signedHeaders {
+		lower[i] = strings.ToLower(h)
+	}
+	signedHeadersStr := strings.Join(lower, ";")
 
 	payloadHash := r.Header.Get("X-Amz-Content-Sha256")
 	if payloadHash == "" {
@@ -212,7 +311,9 @@ func buildCanonicalQueryString(query url.Values, isPresigned bool) string {
 
 	var parts []string
 	for _, k := range keys {
-		for _, v := range filtered[k] {
+		vals := append([]string(nil), filtered[k]...)
+		sort.Strings(vals)
+		for _, v := range vals {
 			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
 		}
 	}

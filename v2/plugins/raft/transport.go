@@ -1,6 +1,8 @@
 package raft
 
 import (
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -70,6 +72,7 @@ type rpcHandler func(kind byte, body []byte) (resp any, err error)
 type rpcServer struct {
 	ln      net.Listener
 	handler rpcHandler
+	token   string
 
 	mu       sync.Mutex
 	accepted map[net.Conn]struct{}
@@ -78,11 +81,17 @@ type rpcServer struct {
 }
 
 func newRPCServer(addr string, handler rpcHandler) (*rpcServer, error) {
+	return newRPCServerAuth(addr, handler, "", nil)
+}
+func newRPCServerAuth(addr string, handler rpcHandler, token string, tlsCfg *tls.Config) (*rpcServer, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	s := &rpcServer{ln: ln, handler: handler, accepted: make(map[net.Conn]struct{})}
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
+	s := &rpcServer{ln: ln, handler: handler, token: token, accepted: make(map[net.Conn]struct{})}
 	s.wg.Add(1)
 	go s.acceptLoop()
 	return s, nil
@@ -103,6 +112,11 @@ func (s *rpcServer) acceptLoop() {
 			conn.Close()
 			return
 		}
+		if len(s.accepted) >= 256 {
+			s.mu.Unlock()
+			conn.Close()
+			continue
+		}
 		s.accepted[conn] = struct{}{}
 		s.mu.Unlock()
 
@@ -112,6 +126,7 @@ func (s *rpcServer) acceptLoop() {
 }
 
 func (s *rpcServer) handleConn(conn net.Conn) {
+	defer func() { _ = recover() }()
 	defer s.wg.Done()
 	defer func() {
 		s.mu.Lock()
@@ -130,7 +145,16 @@ func (s *rpcServer) handleConn(conn net.Conn) {
 		return
 	}
 
-	resp, herr := s.handler(kindBuf[0], body)
+	var env rpcEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		_ = writeFrame(conn, false, []byte("raft: malformed envelope"))
+		return
+	}
+	if s.token != "" && subtle.ConstantTimeCompare([]byte(env.Token), []byte(s.token)) != 1 {
+		_ = writeFrame(conn, false, []byte("raft: unauthorized"))
+		return
+	}
+	resp, herr := s.handler(kindBuf[0], env.Body)
 	if herr != nil {
 		_ = writeFrame(conn, false, []byte(herr.Error()))
 		return
@@ -154,17 +178,37 @@ func (s *rpcServer) Stop() {
 	s.wg.Wait()
 }
 
+type rpcEnvelope struct {
+	Token  string          `json:"token,omitempty"`
+	Sender string          `json:"sender,omitempty"`
+	Body   json.RawMessage `json:"body"`
+}
+
 // rpcCall dials addr fresh, sends one (kind, req) frame, and decodes the
 // response into resp. timeout bounds the whole round trip.
 func rpcCall(addr string, kind byte, req any, resp any, timeout time.Duration) error {
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+	return rpcCallAuth(addr, kind, req, resp, timeout, "", "", nil)
+}
+func rpcCallAuth(addr string, kind byte, req any, resp any, timeout time.Duration, token, sender string, clientTLS *tls.Config) error {
+	var conn net.Conn
+	var err error
+	if clientTLS != nil {
+		d := &net.Dialer{Timeout: timeout}
+		conn, err = tls.DialWithDialer(d, "tcp", addr, clientTLS)
+	} else {
+		conn, err = net.DialTimeout("tcp", addr, timeout)
+	}
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	reqBody, err := json.Marshal(req)
+	inner, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	reqBody, err := json.Marshal(rpcEnvelope{Token: token, Sender: sender, Body: inner})
 	if err != nil {
 		return err
 	}

@@ -20,6 +20,9 @@ func (p *Plugin) SetClassification(ctx context.Context, resource, level string) 
 		return fmt.Errorf("%w: cannot set classification for %q", errNotInitialized, resource)
 	}
 
+	if !ValidClassification(level) {
+		return fmt.Errorf("compliance: invalid classification %q (public|internal|confidential|restricted)", level)
+	}
 	rec := api.ClassificationRecord{Resource: resource, Level: level, SetAt: time.Now()}
 	data, err := json.Marshal(rec)
 	if err != nil {

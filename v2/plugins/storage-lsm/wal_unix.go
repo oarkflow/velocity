@@ -16,3 +16,12 @@ import (
 func platformPosixFsync(f *os.File) error {
 	return unix.Fsync(int(f.Fd()))
 }
+
+// platformLock takes a non-blocking exclusive flock.
+func platformLock(f *os.File) error {
+	return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+}
+
+func platformUnlock(f *os.File) {
+	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+}

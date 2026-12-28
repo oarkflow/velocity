@@ -12,6 +12,7 @@
 package extractor
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/csv"
@@ -26,7 +27,10 @@ import (
 
 // Plugin implements api.Plugin + api.ExtractorService. It is a stateless
 // transform plugin — no storage dependency, Dependencies() returns nil.
-type Plugin struct{}
+type Plugin struct {
+	maxInputBytes  int64
+	maxOutputChars int
+}
 
 func NewPlugin() *Plugin { return &Plugin{} }
 
@@ -35,7 +39,21 @@ func (p *Plugin) Version() string        { return "0.1.0" }
 func (p *Plugin) Dependencies() []string { return nil }
 
 func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
+	cfg := k.Config().Scoped("extractor")
+	p.maxInputBytes = int64(cfg.Int("max_input_mb", 32)) << 20
+	p.maxOutputChars = cfg.Int("max_output_chars", 4<<20)
 	return k.Registry().Provide("extractor", p)
+}
+func (p *Plugin) limits() (int64, int) {
+	in := p.maxInputBytes
+	if in <= 0 {
+		in = 32 << 20
+	}
+	out := p.maxOutputChars
+	if out <= 0 {
+		out = 4 << 20
+	}
+	return in, out
 }
 
 func (p *Plugin) Start(ctx context.Context) error { return nil }
@@ -67,7 +85,14 @@ func (p *Plugin) SupportedTypes(ctx context.Context) ([]string, error) {
 }
 
 func (p *Plugin) Extract(ctx context.Context, contentType string, r io.Reader) (api.ExtractedContent, error) {
-	content, err := io.ReadAll(r)
+	if err := ctx.Err(); err != nil {
+		return api.ExtractedContent{}, err
+	}
+	maxIn, maxOut := p.limits()
+	content, err := io.ReadAll(io.LimitReader(r, maxIn+1))
+	if err == nil && int64(len(content)) > maxIn {
+		return api.ExtractedContent{}, fmt.Errorf("extractor: input too large (max %d bytes)", maxIn)
+	}
 	if err != nil {
 		return api.ExtractedContent{}, fmt.Errorf("extractor: read: %w", err)
 	}
@@ -75,34 +100,47 @@ func (p *Plugin) Extract(ctx context.Context, contentType string, r io.Reader) (
 		return api.ExtractedContent{}, fmt.Errorf("extractor: empty content")
 	}
 
+	var result api.ExtractedContent
+	var rerr error
 	switch normalizeMediaType(contentType) {
 	case "text/plain", "text/markdown":
-		return api.ExtractedContent{Text: string(content)}, nil
+		result = api.ExtractedContent{Text: string(content)}
 
 	case "text/html", "application/xhtml+xml":
-		return api.ExtractedContent{Text: extractHTML(content)}, nil
+		result = api.ExtractedContent{Text: extractHTML(content)}
 
 	case "application/json":
-		return extractJSON(content)
+		result, rerr = extractJSON(content)
 
 	case "text/csv":
-		return extractCSV(content)
+		result, rerr = extractCSV(content)
 
 	case "application/pdf":
-		return extractPDF(content)
+		result, rerr = extractPDF(content)
 
 	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-		return extractDOCX(content)
+		result, rerr = extractDOCX(content)
 
 	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-		return extractXLSX(content)
+		result, rerr = extractXLSX(content)
 
 	case "message/rfc822":
-		return extractEML(content)
+		result, rerr = extractEML(content)
 
 	default:
 		return api.ExtractedContent{}, fmt.Errorf("extractor: unsupported media type %q", contentType)
 	}
+	if rerr != nil {
+		return api.ExtractedContent{}, rerr
+	}
+	if len(result.Text) > maxOut {
+		result.Text = result.Text[:maxOut]
+		if result.Metadata == nil {
+			result.Metadata = map[string]any{}
+		}
+		result.Metadata["truncated"] = true
+	}
+	return result, nil
 }
 
 // --- HTML ---
@@ -146,25 +184,30 @@ func extractJSON(content []byte) (api.ExtractedContent, error) {
 		return api.ExtractedContent{}, fmt.Errorf("extractor/json: %w", err)
 	}
 	var sb strings.Builder
-	var walk func(any)
-	walk = func(v any) {
+	nodes := 0
+	var walk func(any, int)
+	walk = func(v any, depth int) {
+		nodes++
+		if nodes > 100000 || depth > 64 || sb.Len() > 4<<20 {
+			return
+		}
 		switch t := v.(type) {
 		case string:
 			sb.WriteString(t)
 			sb.WriteByte(' ')
 		case map[string]any:
 			for _, vv := range t {
-				walk(vv)
+				walk(vv, depth+1)
 			}
 		case []any:
 			for _, vv := range t {
-				walk(vv)
+				walk(vv, depth+1)
 			}
 		case float64, bool, nil:
 			// numbers/bools/null contribute no extractable text
 		}
 	}
-	walk(v)
+	walk(v, 0)
 	meta := map[string]any{}
 	if m, ok := v.(map[string]any); ok {
 		meta = m
@@ -190,4 +233,31 @@ func extractCSV(content []byte) (api.ExtractedContent, error) {
 		meta["columns"] = len(rows[0])
 	}
 	return api.ExtractedContent{Text: strings.TrimSpace(sb.String()), Metadata: meta}, nil
+}
+
+const (
+	maxZipEntries      = 1000
+	maxZipUncompressed = 128 << 20
+	maxZipEntry        = 64 << 20
+	maxZipRatio        = 100
+)
+
+func checkZip(zr *zip.Reader, inputLen int) error {
+	if len(zr.File) > maxZipEntries {
+		return fmt.Errorf("extractor: too many zip entries %d", len(zr.File))
+	}
+	var total uint64
+	for _, f := range zr.File {
+		if f.UncompressedSize64 > maxZipEntry {
+			return fmt.Errorf("extractor: zip entry %q too large", f.Name)
+		}
+		total += f.UncompressedSize64
+		if total > maxZipUncompressed {
+			return fmt.Errorf("extractor: zip uncompressed size too large")
+		}
+		if f.CompressedSize64 > 0 && f.UncompressedSize64/f.CompressedSize64 > maxZipRatio && f.UncompressedSize64 > 1<<20 {
+			return fmt.Errorf("extractor: zip entry %q compression ratio too high (zip bomb?)", f.Name)
+		}
+	}
+	return nil
 }

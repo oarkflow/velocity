@@ -80,6 +80,9 @@ func (tx *crossTx) Stage(backend api.StorageBackend, ops []api.BatchOp) error {
 		// non-tenant-scoped one into a fake-atomic operation.
 		return fmt.Errorf("transaction: Stage called with a different StorageBackend instance than this transaction's first Stage call — cross-plugin atomicity only works when every participant shares one StorageBackend instance")
 	}
+	if len(tx.ops)+len(ops) > 100000 {
+		return fmt.Errorf("transaction: too many staged ops")
+	}
 	tx.ops = append(tx.ops, ops...)
 	return nil
 }

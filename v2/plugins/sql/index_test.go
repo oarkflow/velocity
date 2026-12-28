@@ -17,6 +17,7 @@ func TestIndexedEquality_UsesIndexNotFullScan(t *testing.T) {
 	ctx := context.Background()
 	eng := NewEngine(newMemKV())
 	mustExec(t, eng, `CREATE TABLE users (id INT PRIMARY KEY, city VARCHAR(255))`)
+	mustExec(t, eng, `CREATE INDEX idx_users_city ON users(city)`)
 	mustExec(t, eng, `INSERT INTO users (id, city) VALUES (1, 'reno')`)
 	mustExec(t, eng, `INSERT INTO users (id, city) VALUES (2, 'nyc')`)
 	mustExec(t, eng, `INSERT INTO users (id, city) VALUES (3, 'reno')`)
@@ -48,6 +49,7 @@ func TestIndexConsistency_UpdateAndDelete(t *testing.T) {
 	ctx := context.Background()
 	eng := NewEngine(newMemKV())
 	mustExec(t, eng, `CREATE TABLE users (id INT PRIMARY KEY, city VARCHAR(255))`)
+	mustExec(t, eng, `CREATE INDEX idx_users_city ON users(city)`)
 	mustExec(t, eng, `INSERT INTO users (id, city) VALUES (1, 'reno')`)
 	mustExec(t, eng, `INSERT INTO users (id, city) VALUES (2, 'nyc')`)
 
@@ -107,6 +109,7 @@ func TestIndexVsFullScan_CorrectnessUnderMixedWrites(t *testing.T) {
 	ctx := context.Background()
 	eng := NewEngine(newMemKV())
 	mustExec(t, eng, `CREATE TABLE items (id INT PRIMARY KEY, bucket INT)`)
+	mustExec(t, eng, `CREATE INDEX idx_items_bucket ON items(bucket)`)
 
 	const n = 600
 	const numBuckets = 7

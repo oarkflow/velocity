@@ -56,6 +56,18 @@ func (p *Plugin) BreakGlassGrant(ctx context.Context, req api.BreakGlassRequest,
 	if approver.Subject == "" {
 		return api.BreakGlassGrant{}, fmt.Errorf("compliance: break-glass grant requires an approver")
 	}
+	if req.Reason == "" {
+		return api.BreakGlassGrant{}, fmt.Errorf("compliance: break-glass grant requires a reason")
+	}
+	approverOK := false
+	for _, r := range approver.Roles {
+		if r == "admin" || r == "breakglass-approver" {
+			approverOK = true
+		}
+	}
+	if !approverOK {
+		return api.BreakGlassGrant{}, fmt.Errorf("compliance: approver lacks admin/breakglass-approver role")
+	}
 	if approver.Subject == req.Requestor {
 		return api.BreakGlassGrant{}, fmt.Errorf("compliance: break-glass grant denied — approver %q cannot approve their own request (segregation of duties)", approver.Subject)
 	}
@@ -94,7 +106,8 @@ func (p *Plugin) BreakGlassGrant(ctx context.Context, req api.BreakGlassRequest,
 			"expiresAt": rec.ExpiresAt,
 		},
 	}); err != nil {
-		return api.BreakGlassGrant{}, fmt.Errorf("compliance: break-glass grant %q was persisted but auditing it failed, treating as a failure: %w", id, err)
+		_ = p.storage.Delete(ctx, []byte(breakGlassKey(id)))
+		return api.BreakGlassGrant{}, fmt.Errorf("compliance: break-glass grant auditing failed, grant rolled back: %w", err)
 	}
 
 	return api.BreakGlassGrant{ID: id, ExpiresAt: rec.ExpiresAt}, nil
@@ -142,3 +155,24 @@ func (p *Plugin) BreakGlassRevoke(ctx context.Context, grantID string) error {
 }
 
 var _ api.BreakGlassService = (*Plugin)(nil)
+
+func (p *Plugin) BreakGlassCheck(ctx context.Context, grantID, requestor, resource string) (bool, error) {
+	if p.storage == nil {
+		return false, errNotInitialized
+	}
+	data, ok, err := p.storage.Get(ctx, []byte(breakGlassKey(grantID)))
+	if err != nil || !ok {
+		return false, err
+	}
+	var rec breakGlassRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return false, err
+	}
+	if rec.Revoked || time.Now().After(rec.ExpiresAt) {
+		return false, nil
+	}
+	if rec.Requestor != requestor || rec.Resource != resource {
+		return false, nil
+	}
+	return true, nil
+}

@@ -1,3 +1,13 @@
+# Velocity v2 example manifest.
+#
+# Secure defaults: web/RESP bind loopback only, there is NO known JWT
+# secret, and crypto keys persist at a stable path under ./data/keys
+# (never silently ephemeral). Before exposing anything beyond
+# loopback: set a real auth-jwt secret (or secret_file), a RESP
+# password, and TLS — the plugins refuse non-loopback binds without
+# auth. Unknown plugin names / config keys / wrong-typed values are
+# boot errors (strict schemas), not silent defaults.
+
 plugin "storage-lsm" {
   enabled true
   config {
@@ -9,29 +19,30 @@ plugin "storage-lsm" {
 plugin "storage-mem" {
   enabled false
   config {
-    _notes "In-memory StorageBackend alternative to storage-lsm. Only one storage-* plugin may be enabled at a time — whichever one is enabled registers the fixed service name 'storage' that every other plugin looks up. Swapping backends is exactly this: flip these two 'enabled' flags, nothing else changes."
+    _notes "In-memory StorageBackend alternative to storage-lsm. Only one storage-* plugin may be enabled at a time — whichever is enabled registers the fixed service name 'storage'. Swapping backends is exactly this: flip these two 'enabled' flags."
   }
 }
 
 plugin "crypto-xchacha" {
   enabled true
   config {
-    _notes "Default crypto provider (XChaCha20-Poly1305). If 'key' is left empty, the plugin generates a random ephemeral key for this process only and logs a Warn — fine for local/dev, NOT for production, since data becomes unreadable across restarts. Set an explicit persistent key before running against real data."
-    key ""
+    _notes "Default crypto provider (XChaCha20-Poly1305). key_file is the stable persistent key path: generated once with 0600 perms and reused across restarts, so secret/KV/object encryption survives restarts (the secret CLI flow depends on this). Set 'key' explicitly or ephemeral_key true only if you understand the consequences; there is no silent ephemeral default."
+    key_file "./data/keys/crypto.key"
   }
 }
 
 plugin "crypto-fips" {
   enabled false
   config {
-    _notes "FIPS-style alternative (AES-256-GCM + PBKDF2) to crypto-xchacha. Only one crypto-* plugin may be enabled at a time, same swap pattern as storage-lsm/storage-mem."
+    _notes "FIPS-style alternative (AES-256-GCM + PBKDF2) to crypto-xchacha. Only one crypto-* plugin may be enabled at a time."
+    key_file "./data/keys/crypto-fips.key"
   }
 }
 
 plugin "kv" {
   enabled true
   config {
-    _notes `Optional, off by default (zero behavior change unless set). When true, values (not keys) are encrypted at rest via whichever "crypto" service is registered (e.g. crypto-xchacha above) — Init fails loudly if encrypt is true but no crypto-* plugin is enabled, rather than silently storing plaintext.`
+    _notes "Optional, off by default. When true, values are encrypted at rest via the 'crypto' service; Init fails loudly if encrypt is true but no crypto-* plugin is enabled."
     encrypt false
   }
 }
@@ -39,7 +50,7 @@ plugin "kv" {
 plugin "object" {
   enabled true
   config {
-    _notes `Optional, off by default (zero behavior change unless set). When true, values (not keys) are encrypted at rest via whichever "crypto" service is registered (e.g. crypto-xchacha above) — Init fails loudly if encrypt is true but no crypto-* plugin is enabled, rather than silently storing plaintext.`
+    _notes "Optional encryption at rest, same pattern as kv."
     encrypt false
   }
 }
@@ -47,14 +58,19 @@ plugin "object" {
 plugin "secret" {
   enabled true
   config {
+    _notes "Secrets are encrypted via the crypto service above; keys_dir is the stable key directory shared with the secret CLI flow."
+    keys_dir "./data/keys"
   }
 }
 
 plugin "auth-jwt" {
   enabled true
   config {
-    _notes "REQUIRED. v1 shipped with a default/hardcoded JWT secret that a pentest found allows admin-token forgery. This plugin's Init refuses to start if 'secret' is empty — there is no built-in fallback. Generate a real random secret (e.g. `openssl rand -base64 48`) and put it here (or better, load it from an environment variable / secret manager in your own deployment tooling) before running against anything real."
-    secret "CHANGE-ME-set-a-real-secret-before-production"
+    _notes "REQUIRED: no default/known secret ships with Velocity. Set 'secret' to a real random value (e.g. `openssl rand -base64 48`) or create the secret_file below as a 0600 file containing one (`openssl rand -base64 48 > ./data/keys/jwt.secret && chmod 600 ./data/keys/jwt.secret`). Init refuses an empty or placeholder secret."
+    secret ""
+    secret_file "./data/keys/jwt.secret"
+    issuer "velocity"
+    audience "velocity"
   }
 }
 
@@ -73,13 +89,15 @@ plugin "auth-oidc" {
 plugin "auth-sts" {
   enabled false
   config {
+    _notes "Direct assume-role is refused unless allow_direct_assume_role is set with trusted_role_arns/trusted_principals/allowed_policy_arns configured."
+    allow_direct_assume_role false
   }
 }
 
 plugin "auth-mfa" {
   enabled false
   config {
-    _notes "TOTP/HOTP second-factor (RFC 4226/6238). Disabled by default — enable once auth-jwt (or another primary Authenticator) is in place, since MFA layers on top of a primary credential rather than replacing one."
+    _notes "TOTP/HOTP second factor (plugin name 'mfa', manifest alias 'auth-mfa'). Enable once a primary auth provider is in place."
   }
 }
 
@@ -92,7 +110,8 @@ plugin "compliance" {
 plugin "replication" {
   enabled false
   config {
-    _notes "Gossip-style membership + async, eventually-consistent replication only — no consensus/quorum protocol. Disabled by default for a single-node deployment; enable for a multi-node cluster."
+    _notes "Gossip membership + async replication. Set cluster_token before enabling; unauthenticated replication is refused unless allow_unauthenticated is explicitly true."
+    allow_unauthenticated false
   }
 }
 
@@ -111,7 +130,9 @@ plugin "search" {
 plugin "web" {
   enabled true
   config {
-    addr ":8090"
+    _notes "Loopback by default. Binding a non-loopback addr without auth/TLS is refused; set allow_unauthenticated only for a deliberate, understood exposure."
+    addr "127.0.0.1:8090"
+    allow_unauthenticated false
   }
 }
 
@@ -124,8 +145,9 @@ plugin "metrics" {
 plugin "backup" {
   enabled true
   config {
-    _notes "HMAC-signed Backup/Restore/Export/Import. Uses its OWN key (independent of the crypto plugin) so backups stay verifiable even if crypto config changes later. Same 'empty generates an ephemeral key + Warn' pattern as crypto-xchacha — set a persistent 'hmac_key' before relying on this for real disaster recovery."
-    hmac_key ""
+    _notes "HMAC-signed backups. hmac_key_file is the stable persistent key path so backups stay verifiable across restarts; create it once (`openssl rand -hex 32 > ./data/keys/backup-hmac.key && chmod 600 ./data/keys/backup-hmac.key`) — boot fails loudly if it is missing rather than silently using an ephemeral key."
+    hmac_key_file "./data/keys/backup-hmac.key"
+    keys_dir "./data/keys"
   }
 }
 
@@ -138,13 +160,16 @@ plugin "envelope" {
 plugin "erasure" {
   enabled false
   config {
-    _notes "GF(2^8) erasure coding + bit-rot detection + self-healing, as an opt-in add-on shard store (service name 'erasure'). The object plugin can route large object bodies through it via its own 'use_erasure_for_large_objects'/'erasure_threshold_bytes' config keys once this is enabled — disabled by default since its background scan loop adds overhead most single-node/dev deployments don't need."
+    _notes "Erasure coding + bit-rot healing, opt-in (background scan overhead)."
   }
 }
 
 plugin "notifications" {
   enabled true
   config {
+    _notes "Webhook delivery is SSRF-guarded: private/loopback targets and plain HTTP are refused unless explicitly allowed. Set signing_secret to sign deliveries."
+    allow_private_webhooks false
+    allow_http_webhooks false
   }
 }
 
@@ -169,38 +194,128 @@ plugin "iam" {
 plugin "redisdata" {
   enabled true
   config {
-    _notes "Redis-compatible List/Set/Hash/SortedSet/PubSub data structures, atop the same storage backend as everything else."
+    _notes "Redis-compatible List/Set/Hash/SortedSet/PubSub structures atop the storage backend."
   }
 }
 
 plugin "resp" {
   enabled true
   config {
-    _notes "Real RESP2 wire-protocol server — point redis-cli or any Redis client at this port. Listens on :6380 (not Redis's default :6379) so it never collides with a real Redis instance on the same machine. See v2/benchmarks/comparison/redis/RESULTS.md for real measured numbers against actual Redis, including scope limitations (no Lua, transactions, cluster mode, or pipelining-optimized throughput yet)."
-    addr ":6380"
+    _notes "RESP2 wire server on loopback. Set 'password' (AUTH) before any non-loopback bind; unauthenticated non-loopback is refused."
+    addr "127.0.0.1:6380"
+    password ""
+    allow_unauthenticated false
   }
 }
 
 plugin "document" {
   enabled true
   config {
-    _notes `JSON documents with dot-notation Get/Set/Delete (e.g. "user.address.city", "tags.0"), atop the same storage backend as kv.`
+    _notes "JSON documents with dot-notation Get/Set/Delete atop the storage backend."
   }
 }
 
 plugin "configio" {
   enabled true
   config {
-    _notes "Export a kv namespace as .env or flat JSON; import .env or nested JSON into a kv namespace (dot-notation flattening)."
+    _notes "Export/import a kv namespace as .env or JSON."
   }
 }
 
 plugin "sandbox" {
   enabled false
   config {
-    _notes "REQUIRED before enabling: set allowed_commands to an explicit list of binaries this deployment may execute — there is no wildcard default-allow, and an empty list means every Run call is refused (safe, but inert). Disabled by default since it grants subprocess-execution capability, which should be an explicit operator decision, not a default. Never invokes a shell (no /bin/sh -c) — arguments are passed as a literal array, so shell metacharacters in an argument are always inert data. Automatically upgrades to real OS-level sandboxing (macOS sandbox-exec, checked live) when available; SandboxResult.Mode reports exactly which isolation level was actually applied — see plugins/sandbox's doc comment. Use RunWithSecrets to inject values from the secret store as environment variables without ever writing them to disk or logs (this is v2's real implementation of the 'secretr exec' concept v1 only ever referenced in an example, never built)."
+    _notes "REQUIRED before enabling: allowed_commands must list the exact binaries this deployment may execute. Empty means every Run is refused (safe, inert). Never invokes a shell."
     allowed_commands []
-    default_max_output_bytes "1048576"
+    default_max_output_bytes 1048576
     default_timeout "30s"
+  }
+}
+
+plugin "tenancy" {
+  enabled false
+  config {
+    _notes "Multi-tenancy scoping for kv/object/search/vector. Disabled by default for single-tenant deployments."
+  }
+}
+
+plugin "tracing" {
+  enabled false
+  config {
+    _notes "OpenTelemetry tracing. Set otlp_endpoint to a real collector to enable export; empty means no-op spans. OTel code ships only in binaries that import this plugin (velocityd does; velocity-kv does not)."
+    otlp_endpoint ""
+    service_name "velocity"
+  }
+}
+
+plugin "transaction" {
+  enabled false
+  config {
+    _notes "Cross-plugin atomic transactions (participants must share one storage backend)."
+  }
+}
+
+plugin "raft" {
+  enabled false
+  config {
+    _notes "Raft consensus. Set cluster_token and peers before enabling; unauthenticated raft RPC is refused unless allow_unauthenticated is explicitly true."
+    allow_unauthenticated false
+  }
+}
+
+plugin "operation" {
+  enabled true
+  config {
+    _notes "Typed operation registry: single dispatch for HTTP/CLI/cron/queue/workflow/webhook/SQL table functions, with veto interceptors."
+  }
+}
+
+plugin "workflow" {
+  enabled true
+  config {
+    _notes "BCL durable workflows: DAG, saga compensation, retries, timers, human approval, signals."
+  }
+}
+
+plugin "queue" {
+  enabled true
+  config {
+    _notes "Durable job queue: visibility timeout, DLQ, priorities, per-tenant fairness."
+  }
+}
+
+plugin "scheduler" {
+  enabled true
+  config {
+    _notes "Persistent cron/one-shot/interval scheduler with fencing lease."
+  }
+}
+
+plugin "pubsub" {
+  enabled true
+  config {
+    _notes "Durable revision-ordered pub/sub + CDC log with consumer offsets and replay (service pubsub-log)."
+  }
+}
+
+plugin "webhook" {
+  enabled true
+  config {
+    _notes "Signed webhooks in/out, replay protection, SSRF guard (private targets refused unless allow_private is explicitly true)."
+  }
+}
+
+plugin "subprocess" {
+  enabled false
+  config {
+    _notes "Subprocess plugin runtime (framed JSON RPC, capability permissions). Enable to run external plugins; see examples/subprocess_plugin."
+  }
+}
+
+plugin "wasmactivity" {
+  enabled false
+  config {
+    _notes "Sandboxed activities. Real .wasm execution is refused until a WASM runtime dependency is added (never faked); sandbox-exec fallback requires allowed_commands exact paths."
+    allowed_commands []
   }
 }

@@ -140,3 +140,19 @@ type StorageBackend interface {
 	Snapshot(ctx context.Context) (Snapshot, error)
 	Close() error
 }
+
+// ExpiryIterator is an OPTIONAL Iterator extension exposing the absolute
+// expiry (unix nanoseconds, 0 = none) of the current entry. Backup/restore
+// and TTL-preserving read-modify-write (KV Incr) use it when present;
+// backends that do not implement it lose TTLs on those paths, which callers
+// must surface rather than hide.
+type ExpiryIterator interface {
+	Iterator
+	ExpiresAt() int64
+}
+
+// ExpiryGetter is an OPTIONAL StorageBackend capability: Get plus the
+// entry's absolute expiry (unix nanoseconds, 0 = none).
+type ExpiryGetter interface {
+	GetWithExpiry(ctx context.Context, key []byte) (value []byte, found bool, expiresAt int64, err error)
+}

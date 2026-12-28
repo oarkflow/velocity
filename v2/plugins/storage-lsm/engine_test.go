@@ -10,6 +10,29 @@ import (
 	"github.com/oarkflow/velocity/v2/api"
 )
 
+// simulateCrash abandons e as a crashed process would: WAL fd closed
+// without flush/checkpoint and the inter-process flock released (the OS
+// does this on process death), so the dir can be reopened.
+func simulateCrash(e *Engine) {
+	if e.w != nil {
+		e.w.pumpStopOnce.Do(func() {
+			if e.w.pumpStop != nil {
+				close(e.w.pumpStop)
+			}
+		})
+		if e.w.pumpDone != nil {
+			<-e.w.pumpDone
+		}
+		e.w.f.Close()
+	}
+	if e.lockFile != nil {
+		platformUnlock(e.lockFile)
+		e.lockFile.Close()
+		e.lockFile = nil
+	}
+	e.closed = true
+}
+
 func TestPutGetDelete(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -51,7 +74,7 @@ func TestWALReplayAfterReopen(t *testing.T) {
 	}
 	// No Close()/Checkpoint(): simulate a crash — reopening must replay the
 	// WAL and recover every write.
-	e.w.f.Close()
+	simulateCrash(e)
 
 	e2, err := Open(dir, true)
 	if err != nil {
@@ -114,7 +137,7 @@ func TestTornWriteTailIsIgnoredOnReplay(t *testing.T) {
 	if err := e.Put(ctx, api.Entry{Key: []byte("good"), Value: []byte("v")}); err != nil {
 		t.Fatal(err)
 	}
-	e.w.f.Close()
+	simulateCrash(e)
 
 	// Simulate a torn write: append a few garbage bytes to the WAL tail,
 	// mimicking a crash mid-append of the next record.

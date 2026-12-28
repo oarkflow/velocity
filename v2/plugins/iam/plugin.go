@@ -77,6 +77,20 @@ func (p *Plugin) PutPolicy(ctx context.Context, name string, pol api.IAMPolicy) 
 	if strings.Contains(name, "/") {
 		return fmt.Errorf("iam: policy name %q must not contain %q", name, "/")
 	}
+	for i, stmt := range pol.Statements {
+		eff := strings.TrimSpace(stmt.Effect)
+		if !strings.EqualFold(eff, "Allow") && !strings.EqualFold(eff, "Deny") {
+			return fmt.Errorf("iam: statement %d has invalid effect %q (must be Allow or Deny)", i, stmt.Effect)
+		}
+		if strings.EqualFold(eff, "Deny") {
+			pol.Statements[i].Effect = "Deny"
+		} else {
+			pol.Statements[i].Effect = "Allow"
+		}
+		if len(stmt.Actions) == 0 || len(stmt.Resources) == 0 {
+			return fmt.Errorf("iam: statement %d must have actions and resources", i)
+		}
+	}
 	pol.Name = name
 	data, err := json.Marshal(pol)
 	if err != nil {
@@ -101,6 +115,21 @@ func (p *Plugin) GetPolicy(ctx context.Context, name string) (api.IAMPolicy, err
 }
 
 func (p *Plugin) DeletePolicy(ctx context.Context, name string) error {
+	// Remove all attachments first so delete+recreate cannot resurrect them.
+	it, err := p.storage.Scan(ctx, []byte(attachRootPrefix))
+	if err == nil {
+		var keys [][]byte
+		for it.Next() {
+			k := string(it.Key())
+			if strings.HasSuffix(k, "/"+name) {
+				keys = append(keys, append([]byte(nil), it.Key()...))
+			}
+		}
+		it.Close()
+		for _, k := range keys {
+			_ = p.storage.Delete(ctx, k)
+		}
+	}
 	return p.storage.Delete(ctx, policyKey(name))
 }
 
@@ -161,26 +190,23 @@ func (p *Plugin) Evaluate(ctx context.Context, principalSubject, action, resourc
 	for _, name := range names {
 		pol, err := p.GetPolicy(ctx, name)
 		if err != nil {
-			// A policy attachment pointing at a since-deleted policy is a
-			// data-consistency issue worth surfacing, not silently
-			// skipping — but it must not itself grant or deny anything.
-			if p.log != nil {
-				p.log.Warn("iam: attached policy no longer exists", "subject", principalSubject, "policy", name, "err", err)
-			}
-			continue
+			// Fail closed: corrupt/missing attached policy denies.
+			return false, fmt.Sprintf("attached policy %q unreadable (fail-closed deny): %v", name, err), nil
 		}
 		for _, stmt := range pol.Statements {
-			if !anyPatternMatches(stmt.Actions, action) || !anyPatternMatches(stmt.Resources, resource) {
+			if !anyActionMatches(stmt.Actions, action) || !anyPatternMatches(stmt.Resources, resource) {
 				continue
 			}
-			switch stmt.Effect {
-			case "Deny":
+			switch {
+			case strings.EqualFold(strings.TrimSpace(stmt.Effect), "Deny"):
 				return false, fmt.Sprintf("explicit Deny in policy %q", name), nil
-			case "Allow":
+			case strings.EqualFold(strings.TrimSpace(stmt.Effect), "Allow"):
 				if !allowed {
 					allowed = true
 					allowReason = fmt.Sprintf("Allow in policy %q", name)
 				}
+			default:
+				return false, fmt.Sprintf("invalid effect %q in policy %q (fail-closed deny)", stmt.Effect, name), nil
 			}
 		}
 	}

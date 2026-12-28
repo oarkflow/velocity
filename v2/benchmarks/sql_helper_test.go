@@ -33,3 +33,15 @@ func bootSQL(b *testing.B) (api.SQLEngine, func()) {
 	}
 	return svc.(api.SQLEngine), func() { _ = k.Shutdown(ctx) }
 }
+
+// bootSQLEngine is bootSQL returning the concrete engine (Prepare,
+// cursor, registries).
+func bootSQLEngine(b *testing.B) (*sql.Engine, func()) {
+	b.Helper()
+	eng, cleanup := bootSQL(b)
+	concrete, ok := eng.(*sql.Engine)
+	if !ok {
+		b.Fatalf("sql service is %T, want *sql.Engine", eng)
+	}
+	return concrete, cleanup
+}

@@ -28,12 +28,20 @@ import (
 // PDFs with unusual font encodings can extract imperfectly) for working
 // out of the box with zero external dependencies, which is the more
 // useful default for an embedded library.
-func extractPDF(content []byte) (api.ExtractedContent, error) {
+func extractPDF(content []byte) (out api.ExtractedContent, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			out, err = api.ExtractedContent{}, fmt.Errorf("extractor/pdf: panic recovered: %v", rec)
+		}
+	}()
 	r, err := pdfreader.Open(content)
 	if err != nil {
 		return api.ExtractedContent{}, fmt.Errorf("extractor/pdf: %w", err)
 	}
 	numPages := r.NumPages()
+	if numPages < 0 || numPages > 1000 {
+		return api.ExtractedContent{}, fmt.Errorf("extractor/pdf: too many pages %d", numPages)
+	}
 	var sb strings.Builder
 	for page := 0; page < numPages; page++ {
 		text, err := r.ExtractText(page)
@@ -44,6 +52,9 @@ func extractPDF(content []byte) (api.ExtractedContent, error) {
 			sb.WriteByte('\n')
 		}
 		sb.WriteString(text)
+		if sb.Len() > 4<<20 {
+			break
+		}
 	}
 	return api.ExtractedContent{
 		Text:     strings.TrimSpace(sb.String()),
@@ -62,6 +73,9 @@ func extractDOCX(content []byte) (api.ExtractedContent, error) {
 	zr, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
 	if err != nil {
 		return api.ExtractedContent{}, fmt.Errorf("extractor/docx: not a valid zip/docx: %w", err)
+	}
+	if err := checkZip(zr, len(content)); err != nil {
+		return api.ExtractedContent{}, err
 	}
 
 	var docXML *zip.File
@@ -83,7 +97,7 @@ func extractDOCX(content []byte) (api.ExtractedContent, error) {
 
 	var sb strings.Builder
 	paragraphs := 0
-	dec := xml.NewDecoder(rc)
+	dec := xml.NewDecoder(io.LimitReader(rc, maxZipEntry))
 	inRun := false
 	for {
 		tok, err := dec.Token()
@@ -106,7 +120,7 @@ func extractDOCX(content []byte) (api.ExtractedContent, error) {
 				inRun = false
 			}
 		case xml.CharData:
-			if inRun {
+			if inRun && sb.Len() < 4<<20 {
 				sb.Write(se)
 			}
 		}
@@ -147,7 +161,7 @@ func extractEML(content []byte) (api.ExtractedContent, error) {
 		// No/unparseable Content-Type: treat the whole body as plain text
 		// (after decoding any Content-Transfer-Encoding), matching
 		// net/mail's own permissive stance on malformed headers.
-		body, readErr := io.ReadAll(msg.Body)
+		body, readErr := io.ReadAll(io.LimitReader(msg.Body, 8<<20))
 		if readErr != nil {
 			return api.ExtractedContent{}, fmt.Errorf("extractor/eml: read body: %w", readErr)
 		}
@@ -159,7 +173,7 @@ func extractEML(content []byte) (api.ExtractedContent, error) {
 	}
 
 	if !strings.HasPrefix(mediaType, "multipart/") {
-		body, readErr := io.ReadAll(msg.Body)
+		body, readErr := io.ReadAll(io.LimitReader(msg.Body, 8<<20))
 		if readErr != nil {
 			return api.ExtractedContent{}, fmt.Errorf("extractor/eml: read body: %w", readErr)
 		}
@@ -208,8 +222,19 @@ type emlParts struct {
 // outer multipart/mixed message alongside attachments), and classifying
 // each leaf part as body text or an attachment.
 func walkMultipart(body io.Reader, boundary string, out *emlParts) error {
+	return walkMultipartDepth(body, boundary, out, 0)
+}
+func walkMultipartDepth(body io.Reader, boundary string, out *emlParts, depth int) error {
+	if depth > 10 {
+		return fmt.Errorf("extractor/eml: multipart nesting too deep")
+	}
 	mr := multipart.NewReader(body, boundary)
+	parts := 0
 	for {
+		parts++
+		if parts > 200 {
+			return fmt.Errorf("extractor/eml: too many parts")
+		}
 		part, err := mr.NextPart()
 		if err == io.EOF {
 			break
@@ -227,7 +252,7 @@ func walkMultipart(body io.Reader, boundary string, out *emlParts) error {
 			if nestedBoundary == "" {
 				continue // malformed nested part: skip rather than fail the whole message
 			}
-			if err := walkMultipart(part, nestedBoundary, out); err != nil {
+			if err := walkMultipartDepth(part, nestedBoundary, out, depth+1); err != nil {
 				return err
 			}
 			continue
@@ -238,7 +263,7 @@ func walkMultipart(body io.Reader, boundary string, out *emlParts) error {
 			continue
 		}
 
-		partBody, err := io.ReadAll(part)
+		partBody, err := io.ReadAll(io.LimitReader(part, 8<<20))
 		if err != nil {
 			return fmt.Errorf("extractor/eml: read part: %w", err)
 		}
@@ -281,7 +306,7 @@ func attachmentFilename(part *multipart.Part) string {
 func decodeTransferEncoding(body []byte, cte string) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(cte)) {
 	case "quoted-printable":
-		out, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body)))
+		out, err := io.ReadAll(io.LimitReader(quotedprintable.NewReader(bytes.NewReader(body)), 8<<20))
 		if err != nil {
 			return nil, fmt.Errorf("extractor/eml: quoted-printable decode: %w", err)
 		}

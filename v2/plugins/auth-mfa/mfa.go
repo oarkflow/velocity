@@ -11,10 +11,12 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
 	"hash"
+	"sync"
 	"time"
 
 	"github.com/oarkflow/velocity/v2/api"
@@ -45,6 +47,9 @@ type Plugin struct {
 	digits    int
 	period    time.Duration
 	skewSteps int
+	mu        sync.Mutex
+	used      map[string]int64
+	failures  map[string][]time.Time
 }
 
 // NewPlugin constructs the MFA plugin. storageDep names the concrete
@@ -77,6 +82,20 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.digits = cfg.Int("digits", p.digits)
 	p.period = cfg.Duration("period", p.period)
 	p.skewSteps = cfg.Int("skew_steps", p.skewSteps)
+	if p.algorithm != SHA1 && p.algorithm != SHA256 && p.algorithm != SHA512 {
+		return fmt.Errorf("%s: invalid algorithm %q", pluginName, p.algorithm)
+	}
+	if p.digits < 6 || p.digits > 8 {
+		return fmt.Errorf("%s: digits must be 6-8", pluginName)
+	}
+	if p.period < 15*time.Second || p.period > 120*time.Second {
+		return fmt.Errorf("%s: period must be 15s-120s", pluginName)
+	}
+	if p.skewSteps < 0 || p.skewSteps > 2 {
+		return fmt.Errorf("%s: skew_steps must be 0-2", pluginName)
+	}
+	p.used = map[string]int64{}
+	p.failures = map[string][]time.Time{}
 
 	if err := k.Registry().Provide(pluginName, p); err != nil {
 		return err
@@ -135,12 +154,43 @@ func (p *Plugin) ValidateCode(ctx context.Context, subject, code string) (bool, 
 		return false, fmt.Errorf("%s: corrupt secret for %q: %w", pluginName, subject, err)
 	}
 
-	currentCounter := time.Now().Unix() / int64(p.period.Seconds())
+	if p.period <= 0 {
+		return false, fmt.Errorf("%s: invalid period", pluginName)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.used == nil {
+		p.used = map[string]int64{}
+	}
+	if p.failures == nil {
+		p.failures = map[string][]time.Time{}
+	}
+	now := time.Now()
+	// throttle: 5 failures / 5 min lockout
+	recent := p.failures[subject][:0]
+	for _, t := range p.failures[subject] {
+		if now.Sub(t) < 5*time.Minute {
+			recent = append(recent, t)
+		}
+	}
+	p.failures[subject] = recent
+	if len(recent) >= 5 {
+		return false, fmt.Errorf("%s: too many failed attempts, locked out", pluginName)
+	}
+	currentCounter := now.Unix() / int64(p.period.Seconds())
 	for i := -p.skewSteps; i <= p.skewSteps; i++ {
-		if hotp(p.algorithm, secretBytes, uint64(currentCounter+int64(i)), p.digits) == code {
+		counter := currentCounter + int64(i)
+		expect := hotp(p.algorithm, secretBytes, uint64(counter), p.digits)
+		if subtle.ConstantTimeCompare([]byte(expect), []byte(code)) == 1 {
+			if last, ok := p.used[subject]; ok && counter <= last {
+				return false, nil // replay
+			}
+			p.used[subject] = counter
+			delete(p.failures, subject)
 			return true, nil
 		}
 	}
+	p.failures[subject] = append(p.failures[subject], now)
 	return false, nil
 }
 

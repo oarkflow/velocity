@@ -1,5 +1,13 @@
 # Velocity v2 — Benchmark Results
 
+> **Read first (v2.1.0, 2026-12-28):** the captures below are historical
+> (2026-10-16, Apple M2 Pro) and predate the v2.1 correctness/security
+> release. Current v2.1 numbers: SQL-vs-SQLite comparison in
+> `SQLITE_COMPARISON.md` (SQLite wins every row on the shared audit VM),
+> scan pagination 10-key page/50k keys LSM 107,744 ns/op 9,998 B/op
+> 16 allocs, mem 1,635 ns/op 1,928 B/op 27 allocs. Re-run on your
+> hardware before quoting any number here as current.
+
 Real numbers from `go test -bench=. -benchmem`, run in-process against the
 actual plugin implementations (booted through the same `kernel.Boot` path
 production uses — no shortcuts), not estimates.

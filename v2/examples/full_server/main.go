@@ -102,6 +102,9 @@ func main() {
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
+	fmt.Println("\n=== unauthenticated API request is rejected ===")
+	doRequest(client, http.MethodGet, "/api/kv/greeting", nil, "")
+
 	fmt.Println("\n=== PUT /api/kv/greeting ===")
 	doRequest(client, http.MethodPut, "/api/kv/greeting", []byte("hello from full_server"), token)
 

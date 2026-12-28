@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
@@ -30,6 +32,35 @@ const ServiceName = "kv"
 // &key[0] panic bug on empty keys, fixed shortly before this rework;
 // reject it explicitly here instead).
 var ErrEmptyKey = errors.New("kv: key must not be empty")
+
+// ErrNegativeTTL is returned for ttl < 0 (previously: silently immortal).
+var ErrNegativeTTL = errors.New("kv: TTL must not be negative")
+
+// kvNamespace prefixes every user key in the shared StorageBackend
+// (inside the tenant scope when a tenant is present:
+// tenant/<id>/kv/<key>). Raw KV therefore cannot read or overwrite
+// plugin-internal keys (b/…, document/…, search/…, secret/…) or another
+// tenant's namespace (tenant/…) — those simply live elsewhere in the
+// keyspace. Plugins that layer on KVService (sql, search, lock) keep
+// working unchanged: their keys are namespaced consistently.
+const kvNamespace = "kv/"
+
+func storageKey(key string) string { return kvNamespace + key }
+
+// storageKeyInto builds the namespaced key in caller scratch when it fits,
+// avoiding an allocation on the GetInto hot path. The returned string
+// aliases buf and must not be retained past the call (backends only look
+// it up).
+var keyBufPool = sync.Pool{New: func() any { b := make([]byte, 256); return &b }}
+
+func storageKeyInto(key string, buf []byte) string {
+	if len(kvNamespace)+len(key) > len(buf) {
+		return kvNamespace + key
+	}
+	n := copy(buf, kvNamespace)
+	n += copy(buf[n:], key)
+	return unsafe.String(&buf[0], n)
+}
 
 // Plugin implements api.Plugin and api.KVService.
 type Plugin struct {
@@ -56,6 +87,7 @@ type Plugin struct {
 	// tests to assert Watch/Close doesn't leak subscriptions.
 	watchMu       sync.Mutex
 	activeWatches int
+	watchDropped  atomic.Int64
 
 	// tenancy is non-nil only if a "tenancy" service is registered — see
 	// Init. When nil, tenant key-prefixing (storageFor) still fully
@@ -93,7 +125,15 @@ func (p *Plugin) Dependencies() []string { return []string{p.storageDep} }
 func (p *Plugin) OptionalDependencies() []string { return []string{"crypto", "tenancy", "tracing"} }
 
 func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
-	p.storage = k.Registry().MustLookup("storage").(api.StorageBackend)
+	svc, ok := k.Registry().Lookup("storage")
+	if !ok {
+		return fmt.Errorf("kv: required service %q not registered", "storage")
+	}
+	storage, ok := svc.(api.StorageBackend)
+	if !ok {
+		return fmt.Errorf("kv: service %q does not implement api.StorageBackend", "storage")
+	}
+	p.storage = storage
 	p.events = k.Events()
 	p.log = k.Logger()
 
@@ -110,15 +150,19 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	}
 
 	if svc, ok := k.Registry().Lookup("tenancy"); ok {
-		if ts, ok := svc.(api.TenantService); ok {
-			p.tenancy = ts
+		ts, ok := svc.(api.TenantService)
+		if !ok {
+			return fmt.Errorf("kv: service %q does not implement api.TenantService (quota would silently be off)", "tenancy")
 		}
+		p.tenancy = ts
 	}
 
 	if svc, ok := k.Registry().Lookup("tracing"); ok {
-		if tr, ok := svc.(api.TracingService); ok {
-			p.tracer = tr
+		tr, ok := svc.(api.TracingService)
+		if !ok {
+			return fmt.Errorf("kv: service %q does not implement api.TracingService", "tracing")
 		}
+		p.tracer = tr
 	}
 
 	return k.Registry().Provide(ServiceName, api.KVService(p))
@@ -128,6 +172,9 @@ func (p *Plugin) Start(ctx context.Context) error { return nil }
 func (p *Plugin) Stop(ctx context.Context) error  { return nil }
 
 func (p *Plugin) Health() api.Health {
+	if p.storage == nil {
+		return api.Health{Status: "down", Detail: "not initialized"}
+	}
 	return api.Health{Status: "ok"}
 }
 
@@ -151,17 +198,20 @@ func (p *Plugin) PutWithTTL(ctx context.Context, key string, value []byte, ttl t
 	if key == "" {
 		return ErrEmptyKey
 	}
-	storage := p.storageFor(ctx)
-
-	if err := p.checkQuota(ctx, storage, key, len(value)); err != nil {
-		return err
+	if ttl < 0 {
+		return ErrNegativeTTL
 	}
+	storage := p.storageFor(ctx)
 
 	sealed, err := p.seal(ctx, key, value)
 	if err != nil {
 		return err
 	}
-	if err := storage.Put(ctx, api.Entry{Key: []byte(key), Value: sealed, TTL: ttl}); err != nil {
+	// Quota compares stored bytes to stored bytes (sealed vs sealed).
+	if err := p.checkQuota(ctx, storage, storageKey(key), len(sealed)); err != nil {
+		return err
+	}
+	if err := storage.Put(ctx, api.Entry{Key: []byte(storageKey(key)), Value: sealed, TTL: ttl}); err != nil {
 		return err
 	}
 	// The event reports the plaintext size (len(value), not len(sealed))
@@ -197,9 +247,9 @@ func (p *Plugin) Get(ctx context.Context, key string) (val []byte, found bool, e
 	var v []byte
 	var hit bool
 	if sk, isSK := st.(api.StringKeyedGetter); isSK {
-		v, hit, err = sk.GetString(ctx, key)
+		v, hit, err = sk.GetString(ctx, storageKey(key))
 	} else {
-		v, hit, err = st.Get(ctx, []byte(key))
+		v, hit, err = st.Get(ctx, []byte(storageKey(key)))
 	}
 	if err != nil || !hit {
 		return v, hit, err
@@ -234,27 +284,27 @@ func (p *Plugin) GetInto(ctx context.Context, key string, buf []byte) ([]byte, b
 	var v []byte
 	var hit bool
 	var err error
+	keyBufp := keyBufPool.Get().(*[]byte)
+	defer keyBufPool.Put(keyBufp)
+	skey := storageKeyInto(key, *keyBufp)
 	if bg, isBG := st.(api.BufferGetter); isBG {
-		v, hit, err = bg.GetInto(ctx, key, buf)
+		v, hit, err = bg.GetInto(ctx, skey, buf)
 	} else if sk, isSK := st.(api.StringKeyedGetter); isSK {
-		v, hit, err = sk.GetString(ctx, key)
+		v, hit, err = sk.GetString(ctx, skey)
 	} else {
-		v, hit, err = st.Get(ctx, []byte(key))
+		v, hit, err = st.Get(ctx, []byte(skey))
 	}
 	if err != nil || !hit {
-		return buf, hit, err
+		return buf[:0], hit, err
 	}
 	if p.crypto == nil {
-		// Unsealing is a no-op, so v may BE buf (BufferGetter wrote into
-		// it) or an owned slice (the fallback paths). Normalize both to buf.
-		if len(v) == 0 {
-			return buf, true, nil
-		}
+		// Empty value must return an empty slice, not the caller's stale
+		// buffer contents.
 		return append(buf[:0], v...), true, nil
 	}
-	plain, err := p.crypto.Decrypt(ctx, v, kvAAD(key))
+	plain, err := p.crypto.Decrypt(ctx, v, kvAAD(ctx, key))
 	if err != nil {
-		return buf, false, fmt.Errorf("kv: unsealing %q: %w", key, err)
+		return buf[:0], false, fmt.Errorf("kv: unsealing %q: %w", key, err)
 	}
 	// plain is freshly allocated by Decrypt, so copy it into the caller's
 	// buffer rather than returning memory the caller cannot own.
@@ -269,7 +319,7 @@ func (p *Plugin) seal(ctx context.Context, key string, value []byte) ([]byte, er
 	if p.crypto == nil {
 		return value, nil
 	}
-	sealed, err := p.crypto.Encrypt(ctx, value, kvAAD(key))
+	sealed, err := p.crypto.Encrypt(ctx, value, kvAAD(ctx, key))
 	if err != nil {
 		return nil, fmt.Errorf("kv: sealing %q: %w", key, err)
 	}
@@ -281,15 +331,18 @@ func (p *Plugin) unseal(ctx context.Context, key string, value []byte) ([]byte, 
 	if p.crypto == nil {
 		return value, nil
 	}
-	plain, err := p.crypto.Decrypt(ctx, value, kvAAD(key))
+	plain, err := p.crypto.Decrypt(ctx, value, kvAAD(ctx, key))
 	if err != nil {
 		return nil, fmt.Errorf("kv: unsealing %q: %w", key, err)
 	}
 	return plain, nil
 }
 
-func kvAAD(key string) []byte {
-	return []byte("kv:" + key)
+// kvAAD binds ciphertext to tenant + key, so a sealed value cannot be
+// swapped onto another key or another tenant's same-named key.
+func kvAAD(ctx context.Context, key string) []byte {
+	tenant, _ := api.TenantFromContext(ctx)
+	return []byte("kv:" + tenant + "\x00" + key)
 }
 
 // checkQuota enforces the tenant's quota (if any) BEFORE a write is
@@ -359,7 +412,7 @@ func (p *Plugin) Delete(ctx context.Context, key string) (err error) {
 	if key == "" {
 		return ErrEmptyKey
 	}
-	if err := p.storageFor(ctx).Delete(ctx, []byte(key)); err != nil {
+	if err := p.storageFor(ctx).Delete(ctx, []byte(storageKey(key))); err != nil {
 		return err
 	}
 	if p.hasSubscribers(api.TopicKVDelete) {
@@ -369,7 +422,11 @@ func (p *Plugin) Delete(ctx context.Context, key string) (err error) {
 }
 
 func (p *Plugin) Exists(ctx context.Context, key string) (bool, error) {
-	_, ok, err := p.Get(ctx, key)
+	if key == "" {
+		return false, ErrEmptyKey
+	}
+	// Existence only: no decrypt of the full value.
+	_, ok, err := p.storageFor(ctx).Get(ctx, []byte(storageKey(key)))
 	return ok, err
 }
 
@@ -394,11 +451,34 @@ func (p *Plugin) Incr(ctx context.Context, key string, delta int64) (result int6
 	p.incrMu.Lock()
 	defer p.incrMu.Unlock()
 
+	storage := p.storageFor(ctx)
 	var cur int64
-	if v, ok, err := p.storageFor(ctx).Get(ctx, []byte(key)); err != nil {
-		return 0, err
-	} else if ok {
-		plain, err := p.unseal(ctx, key, v)
+	var remainingTTL time.Duration
+	var raw []byte
+	var ok bool
+	if eg, isEG := storage.(api.ExpiryGetter); isEG {
+		var expiresAt int64
+		var err error
+		raw, ok, expiresAt, err = eg.GetWithExpiry(ctx, []byte(storageKey(key)))
+		if err != nil {
+			return 0, err
+		}
+		if ok && expiresAt != 0 {
+			remainingTTL = time.Until(time.Unix(0, expiresAt))
+			if remainingTTL <= 0 {
+				ok = false // expired between read and write
+				remainingTTL = 0
+			}
+		}
+	} else {
+		var err error
+		raw, ok, err = storage.Get(ctx, []byte(storageKey(key)))
+		if err != nil {
+			return 0, err
+		}
+	}
+	if ok {
+		plain, err := p.unseal(ctx, key, raw)
 		if err != nil {
 			return 0, err
 		}
@@ -408,14 +488,21 @@ func (p *Plugin) Incr(ctx context.Context, key string, delta int64) (result int6
 		}
 		cur = n
 	}
-
+	// Overflow is an error (Redis), never a silent wrap.
+	if (delta > 0 && cur > (1<<63-1)-delta) || (delta < 0 && cur < (-1<<63)-delta) {
+		return 0, errors.New("kv: increment or decrement would overflow")
+	}
 	next := cur + delta
 	encoded := strconv.FormatInt(next, 10)
 	sealed, err := p.seal(ctx, key, []byte(encoded))
 	if err != nil {
 		return 0, err
 	}
-	if err := p.storageFor(ctx).Put(ctx, api.Entry{Key: []byte(key), Value: sealed}); err != nil {
+	if err := p.checkQuota(ctx, storage, storageKey(key), len(sealed)); err != nil {
+		return 0, err
+	}
+	// Preserve the existing TTL (Redis INCR semantics).
+	if err := storage.Put(ctx, api.Entry{Key: []byte(storageKey(key)), Value: sealed, TTL: remainingTTL}); err != nil {
 		return 0, err
 	}
 	if p.hasSubscribers(api.TopicKVPut) {
@@ -424,11 +511,125 @@ func (p *Plugin) Incr(ctx context.Context, key string, delta int64) (result int6
 	return next, nil
 }
 
-// Keys returns every key matching pattern (path.Match glob syntax). This
-// is an O(n) full scan — intended for small keyspaces and tooling. Scan is
-// the paginated, production-safe path for large keyspaces.
+// Batch implements api.KVBatcher: one crash-atomic backend Batch.
+func (p *Plugin) Batch(ctx context.Context, ops []api.KVBatchOp) error {
+	storage := p.storageFor(ctx)
+	batch := make([]api.BatchOp, 0, len(ops))
+	for _, op := range ops {
+		if op.Key == "" {
+			return ErrEmptyKey
+		}
+		if op.Delete {
+			batch = append(batch, api.BatchOp{Delete: true, Entry: api.Entry{Key: []byte(storageKey(op.Key))}})
+			continue
+		}
+		if op.TTL < 0 {
+			return ErrNegativeTTL
+		}
+		sealed, err := p.seal(ctx, op.Key, op.Value)
+		if err != nil {
+			return err
+		}
+		if err := p.checkQuota(ctx, storage, storageKey(op.Key), len(sealed)); err != nil {
+			return err
+		}
+		batch = append(batch, api.BatchOp{Entry: api.Entry{Key: []byte(storageKey(op.Key)), Value: sealed, TTL: op.TTL}})
+	}
+	if err := storage.Batch(ctx, batch); err != nil {
+		return err
+	}
+	for _, op := range ops {
+		topic := api.TopicKVPut
+		if op.Delete {
+			topic = api.TopicKVDelete
+		}
+		if p.hasSubscribers(topic) {
+			p.publish(ctx, topic, map[string]any{"key": op.Key, "size": len(op.Value)})
+		}
+	}
+	return nil
+}
+
+// Expire implements api.KVExpiryService (Redis EXPIRE).
+func (p *Plugin) Expire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	if key == "" {
+		return false, ErrEmptyKey
+	}
+	if ttl <= 0 {
+		return false, ErrNegativeTTL
+	}
+	p.incrMu.Lock()
+	defer p.incrMu.Unlock()
+	storage := p.storageFor(ctx)
+	raw, ok, err := storage.Get(ctx, []byte(storageKey(key)))
+	if err != nil || !ok {
+		return ok, err
+	}
+	if err := storage.Put(ctx, api.Entry{Key: []byte(storageKey(key)), Value: raw, TTL: ttl}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Persist implements api.KVExpiryService (Redis PERSIST).
+func (p *Plugin) Persist(ctx context.Context, key string) (bool, error) {
+	if key == "" {
+		return false, ErrEmptyKey
+	}
+	p.incrMu.Lock()
+	defer p.incrMu.Unlock()
+	storage := p.storageFor(ctx)
+	eg, isEG := storage.(api.ExpiryGetter)
+	if !isEG {
+		return false, errors.New("kv: backend does not expose expiry; Persist unsupported")
+	}
+	raw, ok, expiresAt, err := eg.GetWithExpiry(ctx, []byte(storageKey(key)))
+	if err != nil || !ok || expiresAt == 0 {
+		return false, err
+	}
+	if err := storage.Put(ctx, api.Entry{Key: []byte(storageKey(key)), Value: raw}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// TTL implements api.KVExpiryService (Redis TTL: -2 missing, -1 no expiry).
+func (p *Plugin) TTL(ctx context.Context, key string) (time.Duration, error) {
+	if key == "" {
+		return 0, ErrEmptyKey
+	}
+	storage := p.storageFor(ctx)
+	eg, isEG := storage.(api.ExpiryGetter)
+	if !isEG {
+		return 0, errors.New("kv: backend does not expose expiry; TTL unsupported")
+	}
+	_, ok, expiresAt, err := eg.GetWithExpiry(ctx, []byte(storageKey(key)))
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return -2 * time.Second, nil
+	}
+	if expiresAt == 0 {
+		return -1 * time.Second, nil
+	}
+	d := time.Until(time.Unix(0, expiresAt))
+	if d < 0 {
+		return -2 * time.Second, nil
+	}
+	return d, nil
+}
+
+// Keys returns every key matching pattern (Redis glob: * crosses "/").
+// O(n) full scan of the kv namespace — tooling/small keyspaces; Scan is
+// the paginated path. Empty pattern returns all keys (documented compat).
 func (p *Plugin) Keys(ctx context.Context, pattern string) ([]string, error) {
-	it, err := p.storageFor(ctx).Scan(ctx, nil)
+	if pattern != "" {
+		if _, err := path.Match(pattern, ""); err != nil {
+			return nil, err // invalid pattern errors before scanning
+		}
+	}
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(kvNamespace))
 	if err != nil {
 		return nil, err
 	}
@@ -436,20 +637,91 @@ func (p *Plugin) Keys(ctx context.Context, pattern string) ([]string, error) {
 
 	var out []string
 	for it.Next() {
-		k := string(it.Key())
-		if pattern == "" || pattern == "*" {
-			out = append(out, k)
-			continue
-		}
-		matched, merr := path.Match(pattern, k)
-		if merr != nil {
-			return nil, merr
-		}
-		if matched {
+		k := strings.TrimPrefix(string(it.Key()), kvNamespace)
+		if pattern == "" || globMatch(pattern, k) {
 			out = append(out, k)
 		}
 	}
 	return out, it.Err()
+}
+
+// globMatch is Redis-style glob matching (* ? [class] [^class] \escape),
+// where * and ? match any bytes including "/".
+func globMatch(pattern, s string) bool {
+	px, sx := 0, 0
+	starP, starS := -1, -1
+	for sx < len(s) {
+		if px < len(pattern) {
+			c := pattern[px]
+			switch {
+			case c == '*':
+				starP, starS = px, sx
+				px++
+				continue
+			case c == '?':
+				px++
+				sx++
+				continue
+			case c == '[':
+				// Parse class; on malformed class treat '[' literally.
+				end := px + 1
+				neg := false
+				if end < len(pattern) && (pattern[end] == '^' || pattern[end] == '!') {
+					neg = true
+					end++
+				}
+				matched := false
+				start := end
+				for end < len(pattern) && pattern[end] != ']' {
+					if end+2 < len(pattern) && pattern[end+1] == '-' && pattern[end+2] != ']' {
+						if s[sx] >= pattern[end] && s[sx] <= pattern[end+2] {
+							matched = true
+						}
+						end += 3
+					} else {
+						if pattern[end] == s[sx] {
+							matched = true
+						}
+						end++
+					}
+				}
+				if end < len(pattern) && end > start {
+					if matched != neg {
+						px = end + 1
+						sx++
+						continue
+					}
+				} else if s[sx] == '[' {
+					px++
+					sx++
+					continue
+				}
+			case c == '\\' && px+1 < len(pattern):
+				if pattern[px+1] == s[sx] {
+					px += 2
+					sx++
+					continue
+				}
+			default:
+				if c == s[sx] {
+					px++
+					sx++
+					continue
+				}
+			}
+		}
+		if starP >= 0 {
+			px = starP + 1
+			starS++
+			sx = starS
+			continue
+		}
+		return false
+	}
+	for px < len(pattern) && pattern[px] == '*' {
+		px++
+	}
+	return px == len(pattern)
 }
 
 // Scan returns up to limit items with the given prefix, resuming after
@@ -484,11 +756,16 @@ func (p *Plugin) Scan(ctx context.Context, prefix string, limit int, cursor stri
 	if limit > 0 {
 		want = limit + 1
 	}
+	scanPrefix := storageKey(prefix)
+	scanCursor := ""
+	if cursor != "" {
+		scanCursor = storageKey(cursor)
+	}
 	if rs, ok := p.storageFor(ctx).(api.RangedScanner); ok && want > 0 {
 		// Used even for the FIRST page (startKey empty): the limit applies to
 		// every page, and bounding page one is what keeps a walk of n keys in
 		// pages of p from ever materializing more than p+1 keys at a time.
-		it, err = rs.ScanFrom(ctx, []byte(prefix), []byte(cursor), want)
+		it, err = rs.ScanFrom(ctx, []byte(scanPrefix), []byte(scanCursor), want)
 		switch {
 		case err == nil:
 			resumed = true // ScanFrom already positions us at the cursor
@@ -501,7 +778,7 @@ func (p *Plugin) Scan(ctx context.Context, prefix string, limit int, cursor stri
 		}
 	}
 	if it == nil {
-		it, err = p.storageFor(ctx).Scan(ctx, []byte(prefix))
+		it, err = p.storageFor(ctx).Scan(ctx, []byte(scanPrefix))
 		if err != nil {
 			return nil, "", err
 		}
@@ -512,9 +789,11 @@ func (p *Plugin) Scan(ctx context.Context, prefix string, limit int, cursor stri
 	count := 0
 
 	for it.Next() {
-		k := string(it.Key())
+		k := strings.TrimPrefix(string(it.Key()), kvNamespace)
 		if !resumed {
-			if k != cursor {
+			// Resume at the first key >= cursor: if the cursor key was
+			// deleted between pages, the rest must not be dropped.
+			if k < cursor {
 				continue
 			}
 			// cursor names the next key to return (set as nextCursor by
@@ -549,14 +828,14 @@ func (p *Plugin) Scan(ctx context.Context, prefix string, limit int, cursor stri
 // them and must be copied if retained past fn. Returning false from fn
 // stops the walk cleanly.
 func (p *Plugin) ScanStream(ctx context.Context, prefix string, fn func(key string, value []byte) (bool, error)) error {
-	it, err := p.storageFor(ctx).Scan(ctx, []byte(prefix))
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(storageKey(prefix)))
 	if err != nil {
 		return err
 	}
 	defer it.Close()
 
 	for it.Next() {
-		k := string(it.Key())
+		k := strings.TrimPrefix(string(it.Key()), kvNamespace)
 		plain, err := p.unseal(ctx, k, it.Value())
 		if err != nil {
 			return err
@@ -577,14 +856,14 @@ func (p *Plugin) ScanStream(ctx context.Context, prefix string, fn func(key stri
 // lazy value path is never touched. This is the right walk for index
 // lookups, whose entries encode everything they carry in the key itself.
 func (p *Plugin) ScanKeysStream(ctx context.Context, prefix string, fn func(key string) (bool, error)) error {
-	it, err := p.storageFor(ctx).Scan(ctx, []byte(prefix))
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(storageKey(prefix)))
 	if err != nil {
 		return err
 	}
 	defer it.Close()
 
 	for it.Next() {
-		keepGoing, err := fn(string(it.Key()))
+		keepGoing, err := fn(strings.TrimPrefix(string(it.Key()), kvNamespace))
 		if err != nil {
 			return err
 		}
@@ -602,14 +881,14 @@ func (p *Plugin) ScanKeysStream(ctx context.Context, prefix string, fn func(key 
 // transient — valid only until the next callback — so anything retained
 // must be copied. Values are never touched, exactly like ScanKeysStream.
 func (p *Plugin) ScanKeysIter(ctx context.Context, prefix string, fn func(key []byte) (bool, error)) error {
-	it, err := p.storageFor(ctx).Scan(ctx, []byte(prefix))
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(storageKey(prefix)))
 	if err != nil {
 		return err
 	}
 	defer it.Close()
 
 	for it.Next() {
-		keepGoing, err := fn(it.Key())
+		keepGoing, err := fn(it.Key()[len(kvNamespace):])
 		if err != nil {
 			return err
 		}
@@ -631,10 +910,14 @@ func (p *Plugin) ScanKeysIter(ctx context.Context, prefix string, fn func(key []
 // the same fallback Plugin.Scan applies for its pagination.
 func (p *Plugin) ScanKeysIterFrom(ctx context.Context, prefix, startKey string, fn func(key []byte) (bool, error)) error {
 	seek := []byte(startKey)
+	storageSeek := seek
+	if len(seek) > 0 {
+		storageSeek = []byte(storageKey(startKey))
+	}
 	st := p.storageFor(ctx)
 	var it api.Iterator
 	if rs, ok := st.(api.RangedScanner); ok {
-		i, err := rs.ScanFrom(ctx, []byte(prefix), seek, 0)
+		i, err := rs.ScanFrom(ctx, []byte(storageKey(prefix)), storageSeek, 0)
 		switch {
 		case err == nil:
 			it = i
@@ -646,7 +929,7 @@ func (p *Plugin) ScanKeysIterFrom(ctx context.Context, prefix, startKey string, 
 		}
 	}
 	if it == nil {
-		i, err := st.Scan(ctx, []byte(prefix))
+		i, err := st.Scan(ctx, []byte(storageKey(prefix)))
 		if err != nil {
 			return err
 		}
@@ -655,7 +938,7 @@ func (p *Plugin) ScanKeysIterFrom(ctx context.Context, prefix, startKey string, 
 	defer it.Close()
 
 	for it.Next() {
-		k := it.Key()
+		k := it.Key()[len(kvNamespace):]
 		if len(seek) > 0 && bytes.Compare(k, seek) < 0 {
 			continue // not-skipped-by-backend fallback path
 		}
@@ -673,6 +956,10 @@ func (p *Plugin) ScanKeysIterFrom(ctx context.Context, prefix, startKey string, 
 func (p *Plugin) publish(ctx context.Context, topic string, payload any) {
 	if p.events == nil {
 		return
+	}
+	if m, ok := payload.(map[string]any); ok {
+		tenant, _ := api.TenantFromContext(ctx)
+		m["tenant"] = tenant
 	}
 	p.events.Publish(ctx, api.Event{Topic: topic, Source: p.Name(), Payload: payload})
 }
@@ -710,27 +997,39 @@ func (p *Plugin) Watch(ctx context.Context, prefix string) (<-chan api.ChangeEve
 	if p.events == nil {
 		return nil, nil, errors.New("kv: no event bus available to watch")
 	}
-
+	watchTenant, _ := api.TenantFromContext(ctx)
 	out := make(chan api.ChangeEvent, 16)
 	var closeOnce sync.Once
-	var sub api.Subscription
+	var mu sync.RWMutex
+	closed := false
 
 	deliver := func(ctx context.Context, ev api.Event) {
 		m, _ := ev.Payload.(map[string]any)
 		key, _ := m["key"].(string)
+		tenant, _ := m["tenant"].(string)
+		if tenant != watchTenant {
+			return // tenant isolation: never deliver other tenants' keys
+		}
 		if !strings.HasPrefix(key, prefix) {
 			return
 		}
 		ce := api.ChangeEvent{Topic: ev.Topic, Key: key, Deleted: ev.Topic == api.TopicKVDelete}
+		mu.RLock()
+		defer mu.RUnlock()
+		if closed {
+			return
+		}
+		// Non-blocking: a slow watcher must not stall publishers (the
+		// bus is synchronous). Drops are counted, not silent.
 		select {
 		case out <- ce:
-		case <-ctx.Done():
+		default:
+			p.watchDropped.Add(1)
 		}
 	}
 
 	putSub := p.events.Subscribe(api.TopicKVPut, deliver)
 	delSub := p.events.Subscribe(api.TopicKVDelete, deliver)
-	_ = sub // placeholder to keep symmetry with object plugin's single-sub variant if refactored later
 
 	p.watchMu.Lock()
 	p.activeWatches++
@@ -740,15 +1039,16 @@ func (p *Plugin) Watch(ctx context.Context, prefix string) (<-chan api.ChangeEve
 		closeOnce.Do(func() {
 			putSub.Unsubscribe()
 			delSub.Unsubscribe()
+			mu.Lock()
+			closed = true
 			close(out)
+			mu.Unlock()
 			p.watchMu.Lock()
 			p.activeWatches--
 			p.watchMu.Unlock()
 		})
 	}
 
-	// Auto-close if the caller's context is cancelled without an explicit
-	// Close call.
 	go func() {
 		<-ctx.Done()
 		closeFn()
@@ -756,6 +1056,9 @@ func (p *Plugin) Watch(ctx context.Context, prefix string) (<-chan api.ChangeEve
 
 	return out, &watchHandle{closeOnce: closeFn}, nil
 }
+
+// WatchDropped reports events dropped because a watcher was too slow.
+func (p *Plugin) WatchDropped() int64 { return p.watchDropped.Load() }
 
 // ActiveWatches reports the number of currently-open Watch subscriptions.
 // Exported for tests only (both in-package and, since it's a plain
@@ -768,7 +1071,9 @@ func (p *Plugin) ActiveWatches() int {
 }
 
 var (
-	_ api.Plugin    = (*Plugin)(nil)
-	_ api.KVService = (*Plugin)(nil)
-	_ api.Watchable = (*Plugin)(nil)
+	_ api.Plugin          = (*Plugin)(nil)
+	_ api.KVService       = (*Plugin)(nil)
+	_ api.Watchable       = (*Plugin)(nil)
+	_ api.KVBatcher       = (*Plugin)(nil)
+	_ api.KVExpiryService = (*Plugin)(nil)
 )

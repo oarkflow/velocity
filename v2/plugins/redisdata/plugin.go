@@ -25,6 +25,7 @@ package redisdata
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/oarkflow/velocity/v2/api"
@@ -41,6 +42,9 @@ type Plugin struct {
 	// listMu serializes List mutations (LPush/RPush/LPop/RPop) per-plugin
 	// (not per-key) — correctness over concurrency granularity, matching
 	// the coarse-lock precedent already established by plugins/kv's Incr.
+	// mu serializes all structure operations (atomic multi-op, type/TTL
+	// registry consistency). Coarse but correct.
+	mu     sync.Mutex
 	listMu sync.Mutex
 
 	// zsetMu serializes ZAdd/ZRem, which each need an atomic
@@ -74,7 +78,15 @@ func (p *Plugin) Version() string        { return "0.1.0" }
 func (p *Plugin) Dependencies() []string { return []string{p.storageDep} }
 
 func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
-	p.storage = k.Registry().MustLookup("storage").(api.StorageBackend)
+	svc, ok := k.Registry().Lookup("storage")
+	if !ok {
+		return fmt.Errorf("redisdata: no \"storage\" service registered")
+	}
+	storage, ok := svc.(api.StorageBackend)
+	if !ok {
+		return fmt.Errorf("redisdata: \"storage\" service does not implement api.StorageBackend")
+	}
+	p.storage = storage
 	p.log = k.Logger()
 
 	if err := k.Registry().Provide("list", api.ListService(p)); err != nil {
@@ -92,13 +104,22 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	if err := k.Registry().Provide("pubsub", api.PubSubService(p)); err != nil {
 		return err
 	}
+	if err := k.Registry().Provide("keyspace", api.KeyspaceService(p)); err != nil {
+		return err
+	}
 	return nil
 }
 
 func (p *Plugin) Start(ctx context.Context) error { return nil }
-func (p *Plugin) Stop(ctx context.Context) error  { return nil }
+func (p *Plugin) Stop(ctx context.Context) error {
+	p.closeAllSubs()
+	return nil
+}
 
 func (p *Plugin) Health() api.Health {
+	if p.storage == nil {
+		return api.Health{Status: "down", Detail: "not initialized"}
+	}
 	return api.Health{Status: "ok"}
 }
 
@@ -109,4 +130,5 @@ var (
 	_ api.HashService      = (*Plugin)(nil)
 	_ api.SortedSetService = (*Plugin)(nil)
 	_ api.PubSubService    = (*Plugin)(nil)
+	_ api.KeyspaceService  = (*Plugin)(nil)
 )

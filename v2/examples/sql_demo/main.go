@@ -124,6 +124,43 @@ func main() {
 	must(db.QueryRowContext(ctx, `SELECT COUNT(*) FROM customers`).Scan(&count))
 	fmt.Printf("total customers after database/sql insert: %d\n", count)
 
+	section("10. v2.1: constraints, expressions, CTE, window, upsert")
+	concrete := eng.(*sqlplugin.Engine)
+	exec(ctx, eng, `CREATE TABLE products (id INT PRIMARY KEY, sku TEXT UNIQUE, price DECIMAL(10,2) CHECK (price >= 0), stock INT DEFAULT 0)`)
+	exec(ctx, eng, `INSERT INTO products (id, sku, price, stock) VALUES (1, 'A-1', 19.99, 5), (2, 'B-2', 5.50, 0)`)
+	exec(ctx, eng, `UPDATE products SET stock = stock + 10 WHERE id = 1`)
+	if _, err := eng.Exec(ctx, `INSERT INTO products (id, sku, price) VALUES (3, 'A-1', 1.00)`); err != nil {
+		fmt.Printf("duplicate UNIQUE sku correctly rejected: %v\n", err)
+	}
+	exec(ctx, eng, `INSERT INTO products (id, sku, price, stock) VALUES (1, 'A-1', 21.00, 7) ON CONFLICT(id) DO UPDATE SET price = excluded.price`)
+	rows = query(ctx, eng, `WITH ranked AS (SELECT sku, price, RANK() OVER (ORDER BY price DESC) AS r FROM products) SELECT sku, price, r FROM ranked ORDER BY r`)
+	fmt.Printf("ranked products (exact DECIMAL prices): %v\n", rows)
+	exec(ctx, eng, `CREATE INDEX idx_products_sku ON products(sku)`)
+	lines, err := concrete.Explain(ctx, `SELECT id FROM products WHERE sku = 'A-1'`)
+	must(err)
+	fmt.Printf("EXPLAIN sku lookup: %v\n", lines)
+
+	section("11. v2.1: prepared statement, cursor, custom function")
+	must(concrete.RegisterScalarFunc("shout", func(_ context.Context, args []any) (any, error) {
+		return fmt.Sprintf("%v!", args[0]), nil
+	}))
+	rows = query(ctx, eng, `SELECT shout(name) AS s FROM customers WHERE id = 1`)
+	fmt.Printf("custom scalar function: %v\n", rows)
+	prep, err := concrete.Prepare(ctx, `SELECT name FROM customers WHERE id = ?`)
+	must(err)
+	defer prep.Close()
+	rs, err := prep.Query(ctx, 2)
+	must(err)
+	fmt.Printf("prepared query: %v\n", rs.Values)
+	cur, err := concrete.QueryCursor(ctx, `SELECT id, name FROM customers ORDER BY id`)
+	must(err)
+	fmt.Printf("cursor columns: %v\n", cur.Columns())
+	for cur.Next() {
+		fmt.Printf("  cursor row: %v\n", cur.Values())
+	}
+	must(cur.Err())
+	must(cur.Close())
+
 	fmt.Println("\ndone.")
 }
 

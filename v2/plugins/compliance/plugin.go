@@ -63,6 +63,8 @@ type Plugin struct {
 	// Violation webhook alerting (v1 violations.go), config-driven —
 	// empty violationWebhookURL disables delivery entirely (violations
 	// are still recorded/queryable, just not pushed anywhere).
+	auditKey            []byte
+	allowPrivateWebhook bool
 	violationWebhookURL string
 	violationRateLimit  int // max webhook deliveries per rolling minute; <=0 means unlimited
 	httpClient          *http.Client
@@ -109,7 +111,17 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.rules = loadRules(cfg)
 	p.violationWebhookURL = cfg.String("violation_webhook_url", "")
 	p.violationRateLimit = cfg.Int("violation_webhook_rate_limit", 60)
-	p.httpClient = &http.Client{Timeout: 5 * time.Second}
+	p.allowPrivateWebhook = cfg.Bool("allow_private_violation_webhook", false)
+	if k := cfg.String("audit_hmac_key", ""); k != "" {
+		p.auditKey = []byte(k)
+	} else if kf := cfg.String("audit_key_file", ""); kf != "" {
+		key, err := loadOrCreateAuditKey(kf)
+		if err != nil {
+			return fmt.Errorf("compliance: audit_key_file: %w", err)
+		}
+		p.auditKey = key
+	}
+	p.httpClient = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
 
 	if err := k.Registry().Provide("compliance", p); err != nil {
 		return err

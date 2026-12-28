@@ -58,6 +58,7 @@ package object
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -69,6 +70,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oarkflow/velocity/v2/api"
@@ -107,6 +109,10 @@ type versionRecord struct {
 	Meta             api.ObjectMeta      `json:"meta"`
 	Retention        api.RetentionPolicy `json:"retention"`
 	StoredViaErasure bool                `json:"stored_via_erasure,omitempty"`
+	// Compressed marks lifecycle-transitioned (archive-class) blocks:
+	// each block is gzip-compressed after sealing layout was chosen, so
+	// reads decompress per block. See applyLifecycle transition.
+	Compressed bool `json:"compressed,omitempty"`
 }
 
 // Plugin implements api.Plugin and api.ObjectService.
@@ -147,7 +153,14 @@ type Plugin struct {
 
 	lifecycleInterval time.Duration
 	stopCh            chan struct{}
+	stopOnce          sync.Once
+	startOnce         sync.Once
 	wg                sync.WaitGroup
+	// mu serializes read-modify-write operations (retention, delete,
+	// bucket create/delete, conditional put, multipart complete) so
+	// check-then-act sequences are atomic in-process.
+	mu           sync.Mutex
+	watchDropped atomic.Int64
 
 	// tracer is non-nil only if a "tracing" service is registered — see
 	// Init. When nil, every span-wrapping block below is a correctness
@@ -181,23 +194,31 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.storage = k.Registry().MustLookup("storage").(api.StorageBackend)
 	p.events = k.Events()
 	p.log = k.Logger()
-	if d := k.Config().Scoped(p.Name()).Duration("lifecycle_interval", 0); d > 0 {
+	if d := k.Config().Scoped(p.Name()).Duration("lifecycle_interval", 0); d != 0 {
+		if d < 0 {
+			return fmt.Errorf("object: lifecycle_interval must be positive (got %s)", d)
+		}
 		p.lifecycleInterval = d
 	}
 
 	cfg := k.Config().Scoped(p.Name())
 	p.useErasure = cfg.Bool("use_erasure_for_large_objects", false)
 	p.erasureThreshold = int64(cfg.Int("erasure_threshold_bytes", 1<<20))
+	if p.erasureThreshold <= 0 {
+		return fmt.Errorf("object: erasure_threshold_bytes must be positive (got %d)", p.erasureThreshold)
+	}
 	if p.useErasure {
-		if svc, ok := k.Registry().Lookup("erasure"); ok {
-			if es, ok := svc.(api.ShardStore); ok {
-				p.erasure = es
-			} else if p.log != nil {
-				p.log.Warn("object: service registered under \"erasure\" does not implement api.ShardStore, ignoring")
-			}
-		} else if p.log != nil {
-			p.log.Warn("object: use_erasure_for_large_objects is true but no \"erasure\" service is registered — large objects will use normal block storage")
+		// Loud failure, never silent fallback to plain storage when the
+		// operator asked for erasure durability.
+		svc, ok := k.Registry().Lookup("erasure")
+		if !ok {
+			return fmt.Errorf("object: use_erasure_for_large_objects is true but no \"erasure\" service is registered")
 		}
+		es, ok := svc.(api.ShardStore)
+		if !ok {
+			return fmt.Errorf("object: service registered under \"erasure\" does not implement api.ShardStore")
+		}
+		p.erasure = es
 	}
 
 	if cfg.Bool("encrypt", false) {
@@ -222,32 +243,70 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 }
 
 func (p *Plugin) Start(ctx context.Context) error {
-	p.wg.Add(1)
-	go p.lifecycleLoop(ctx)
+	p.startOnce.Do(func() {
+		p.wg.Add(1)
+		go p.lifecycleLoop(ctx)
+	})
 	return nil
 }
 
 func (p *Plugin) Stop(ctx context.Context) error {
-	close(p.stopCh)
+	p.stopOnce.Do(func() { close(p.stopCh) })
 	p.wg.Wait()
 	return nil
 }
 
 func (p *Plugin) Health() api.Health {
+	if p.storage == nil {
+		return api.Health{Status: "down", Detail: "not initialized"}
+	}
 	return api.Health{Status: "ok"}
+}
+
+// escapeSeg makes bucket/key a single unambiguous storage segment:
+// % and / are percent-escaped, so keys ending in /latest or containing
+// /v/<id>/meta can never collide with internal records. Escaping is a
+// per-byte homomorphism, so an escaped prefix still prefix-matches.
+func escapeSeg(s string) string {
+	r := strings.NewReplacer("%", "%25", "/", "%2F")
+	return r.Replace(s)
+}
+
+func unescapeSeg(s string) string {
+	r := strings.NewReplacer("%2F", "/", "%25", "%")
+	return r.Replace(s)
+}
+
+func validateBucket(bucket string) error {
+	if bucket == "" || strings.Contains(bucket, "/") || bucket == "." || bucket == ".." {
+		return fmt.Errorf("object: invalid bucket name %q", bucket)
+	}
+	return nil
+}
+
+func validateKey(key string) error {
+	if key == "" {
+		return fmt.Errorf("object: key must not be empty")
+	}
+	return nil
 }
 
 // --- bucket ops ---
 
-func bucketMetaKey(bucket string) string        { return "b/" + bucket + "/meta" }
-func bucketLifecycleKey(bucket string) string   { return "b/" + bucket + "/lc" }
-func objectPrefix(bucket string) string         { return "b/" + bucket + "/o/" }
-func objectLatestKey(bucket, key string) string { return objectPrefix(bucket) + key + "/latest" }
+func bucketMetaKey(bucket string) string      { return "b/" + escapeSeg(bucket) + "/meta" }
+func bucketLifecycleKey(bucket string) string { return "b/" + escapeSeg(bucket) + "/lc" }
+func objectPrefix(bucket string) string       { return "b/" + escapeSeg(bucket) + "/o/" }
+func objectLatestKey(bucket, key string) string {
+	return objectPrefix(bucket) + escapeSeg(key) + "/latest"
+}
 func objectVersionMetaKey(bucket, key, versionID string) string {
-	return objectPrefix(bucket) + key + "/v/" + versionID + "/meta"
+	return objectPrefix(bucket) + escapeSeg(key) + "/v/" + versionID + "/meta"
 }
 func objectVersionDataKey(bucket, key, versionID string) string {
-	return objectPrefix(bucket) + key + "/v/" + versionID + "/data"
+	return objectPrefix(bucket) + escapeSeg(key) + "/v/" + versionID + "/data"
+}
+func objectKeyPrefix(bucket, key string) string {
+	return objectPrefix(bucket) + escapeSeg(key) + "/"
 }
 
 // blockKey addresses one fixed-size block of a version's body (see
@@ -267,8 +326,9 @@ func blockCount(size int64) int {
 
 // blockAAD binds a sealed block to its exact bucket/key/versionID/index,
 // so a ciphertext can never be silently swapped for another block's.
-func blockAAD(bucket, key, versionID string, n int) []byte {
-	return []byte(fmt.Sprintf("object-block:%s:%s:%s:%d", bucket, key, versionID, n))
+func blockAAD(ctx context.Context, bucket, key, versionID string, n int) []byte {
+	tenant, _ := api.TenantFromContext(ctx)
+	return []byte(fmt.Sprintf("object-block:%d:%s|%d:%s|%d:%s|%d:%s|%d", len(tenant), tenant, len(bucket), bucket, len(key), key, len(versionID), versionID, n))
 }
 
 // sealBlock/unsealBlock encrypt/decrypt one fixed-size body block. No-ops
@@ -277,7 +337,7 @@ func (p *Plugin) sealBlock(ctx context.Context, bucket, key, versionID string, n
 	if p.crypto == nil {
 		return data, nil
 	}
-	sealed, err := p.crypto.Encrypt(ctx, data, blockAAD(bucket, key, versionID, n))
+	sealed, err := p.crypto.Encrypt(ctx, data, blockAAD(ctx, bucket, key, versionID, n))
 	if err != nil {
 		return nil, fmt.Errorf("object: sealing block %d of %s/%s: %w", n, bucket, key, err)
 	}
@@ -288,7 +348,7 @@ func (p *Plugin) unsealBlock(ctx context.Context, bucket, key, versionID string,
 	if p.crypto == nil {
 		return data, nil
 	}
-	plain, err := p.crypto.Decrypt(ctx, data, blockAAD(bucket, key, versionID, n))
+	plain, err := p.crypto.Decrypt(ctx, data, blockAAD(ctx, bucket, key, versionID, n))
 	if err != nil {
 		return nil, fmt.Errorf("object: unsealing block %d of %s/%s: %w", n, bucket, key, err)
 	}
@@ -297,8 +357,9 @@ func (p *Plugin) unsealBlock(ctx context.Context, bucket, key, versionID string,
 
 // wholeAAD binds a sealed whole-object blob (the erasure-coded storage
 // path) to its exact bucket/key/versionID.
-func wholeAAD(bucket, key, versionID string) []byte {
-	return []byte(fmt.Sprintf("object-erasure:%s:%s:%s", bucket, key, versionID))
+func wholeAAD(ctx context.Context, bucket, key, versionID string) []byte {
+	tenant, _ := api.TenantFromContext(ctx)
+	return []byte(fmt.Sprintf("object-erasure:%d:%s|%d:%s|%d:%s|%d:%s", len(tenant), tenant, len(bucket), bucket, len(key), key, len(versionID), versionID))
 }
 
 // sealWhole/unsealWhole encrypt/decrypt an entire object body as one blob
@@ -309,7 +370,7 @@ func (p *Plugin) sealWhole(ctx context.Context, bucket, key, versionID string, d
 	if p.crypto == nil {
 		return data, nil
 	}
-	sealed, err := p.crypto.Encrypt(ctx, data, wholeAAD(bucket, key, versionID))
+	sealed, err := p.crypto.Encrypt(ctx, data, wholeAAD(ctx, bucket, key, versionID))
 	if err != nil {
 		return nil, fmt.Errorf("object: sealing %s/%s for erasure storage: %w", bucket, key, err)
 	}
@@ -320,7 +381,7 @@ func (p *Plugin) unsealWhole(ctx context.Context, bucket, key, versionID string,
 	if p.crypto == nil {
 		return data, nil
 	}
-	plain, err := p.crypto.Decrypt(ctx, data, wholeAAD(bucket, key, versionID))
+	plain, err := p.crypto.Decrypt(ctx, data, wholeAAD(ctx, bucket, key, versionID))
 	if err != nil {
 		return nil, fmt.Errorf("object: unsealing %s/%s from erasure storage: %w", bucket, key, err)
 	}
@@ -345,6 +406,11 @@ func splitBlocks(data []byte) [][]byte {
 }
 
 func (p *Plugin) CreateBucket(ctx context.Context, bucket string) error {
+	if err := validateBucket(bucket); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	_, ok, err := p.storageFor(ctx).Get(ctx, []byte(bucketMetaKey(bucket)))
 	if err != nil {
 		return err
@@ -360,17 +426,41 @@ func (p *Plugin) CreateBucket(ctx context.Context, bucket string) error {
 }
 
 func (p *Plugin) DeleteBucket(ctx context.Context, bucket string) error {
+	if err := validateBucket(bucket); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err := p.requireBucket(ctx, bucket); err != nil {
 		return err
 	}
-	objs, err := p.ListObjects(ctx, bucket, "")
+	// Any object/version/multipart key makes the bucket non-empty —
+	// including non-latest versions and locked objects. Otherwise
+	// delete meta + lifecycle + anything else under the bucket prefix,
+	// so a recreated bucket inherits nothing.
+	prefix := "b/" + escapeSeg(bucket) + "/"
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(prefix))
 	if err != nil {
 		return err
 	}
-	if len(objs) > 0 {
-		return ErrBucketNotEmpty
+	var ops []api.BatchOp
+	for it.Next() {
+		k := string(it.Key())
+		if strings.Contains(k, "/o/") {
+			it.Close()
+			return ErrBucketNotEmpty
+		}
+		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: append([]byte(nil), it.Key()...)}})
 	}
-	return p.storageFor(ctx).Delete(ctx, []byte(bucketMetaKey(bucket)))
+	if err := it.Err(); err != nil {
+		it.Close()
+		return err
+	}
+	it.Close()
+	if len(ops) == 0 {
+		return nil
+	}
+	return p.storageFor(ctx).Batch(ctx, ops)
 }
 
 func (p *Plugin) requireBucket(ctx context.Context, bucket string) error {
@@ -386,13 +476,24 @@ func (p *Plugin) requireBucket(ctx context.Context, bucket string) error {
 
 // --- object ops ---
 
-func newVersionID() string {
+func newVersionID() (string, error) {
 	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("%020d-%s", time.Now().UnixNano(), hex.EncodeToString(b[:]))
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("object: generate version id: %w", err)
+	}
+	return fmt.Sprintf("%020d-%s", time.Now().UnixNano(), hex.EncodeToString(b[:])), nil
 }
 
-func (p *Plugin) PutObject(ctx context.Context, bucket, key string, r io.Reader, meta api.ObjectMeta) (_ api.ObjectMeta, err error) {
+func (p *Plugin) PutObject(ctx context.Context, bucket, key string, r io.Reader, meta api.ObjectMeta) (api.ObjectMeta, error) {
+	return p.putObject(ctx, bucket, key, r, meta, api.PutObjectOptions{})
+}
+
+// PutObjectConditional implements api.ConditionalObjectService.
+func (p *Plugin) PutObjectConditional(ctx context.Context, bucket, key string, r io.Reader, meta api.ObjectMeta, opts api.PutObjectOptions) (api.ObjectMeta, error) {
+	return p.putObject(ctx, bucket, key, r, meta, opts)
+}
+
+func (p *Plugin) putObject(ctx context.Context, bucket, key string, r io.Reader, meta api.ObjectMeta, opts api.PutObjectOptions) (_ api.ObjectMeta, err error) {
 	if p.tracer != nil {
 		var end func()
 		ctx, end = p.tracer.StartSpan(ctx, "object.PutObject")
@@ -406,6 +507,12 @@ func (p *Plugin) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 		}()
 	}
 
+	if err := validateBucket(bucket); err != nil {
+		return api.ObjectMeta{}, err
+	}
+	if err := validateKey(key); err != nil {
+		return api.ObjectMeta{}, err
+	}
 	if err := p.requireBucket(ctx, bucket); err != nil {
 		return api.ObjectMeta{}, err
 	}
@@ -414,10 +521,28 @@ func (p *Plugin) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 		return api.ObjectMeta{}, err
 	}
 
+	// Conditional check + version install are atomic under mu.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if opts.IfNoneMatch == "*" || opts.IfMatchETag != "" {
+		cur, err := p.getVersionRecord(ctx, bucket, key, "")
+		if opts.IfNoneMatch == "*" && err == nil {
+			return api.ObjectMeta{}, fmt.Errorf("object: precondition failed: %s/%s already exists (If-None-Match)", bucket, key)
+		}
+		if opts.IfMatchETag != "" && (err != nil || cur.Meta.ETag != opts.IfMatchETag) {
+			return api.ObjectMeta{}, fmt.Errorf("object: precondition failed: ETag mismatch for %s/%s (If-Match)", bucket, key)
+		}
+	}
+
 	sum := sha256.Sum256(data)
 	meta.Bucket = bucket
 	meta.Key = key
-	meta.VersionID = newVersionID()
+	vid, err := newVersionID()
+	if err != nil {
+		return api.ObjectMeta{}, err
+	}
+	meta.VersionID = vid
+	meta.StorageClass = ""
 	meta.Size = int64(len(data))
 	meta.ETag = hex.EncodeToString(sum[:])
 	meta.CreatedAt = time.Now().UTC()
@@ -470,9 +595,11 @@ func (p *Plugin) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 	return meta, nil
 }
 
-// readFullBody reconstructs a version's complete body, either from its
-// erasure shard set or by concatenating its blocks in order.
+// readFullBody reconstructs a version's complete body and verifies it:
+// block count/lengths, total size, and SHA-256 ETag. Corruption is an
+// error, never a silently short body.
 func (p *Plugin) readFullBody(ctx context.Context, bucket, key string, rec versionRecord) ([]byte, error) {
+	var body []byte
 	if rec.StoredViaErasure {
 		if p.erasure == nil {
 			return nil, errors.New("object: version was stored via erasure coding but no \"erasure\" service is registered in this boot")
@@ -481,26 +608,66 @@ func (p *Plugin) readFullBody(ctx context.Context, bucket, key string, rec versi
 		if err != nil {
 			return nil, err
 		}
-		return p.unsealWhole(ctx, bucket, key, rec.Meta.VersionID, data)
+		plain, err := p.unsealWhole(ctx, bucket, key, rec.Meta.VersionID, data)
+		if err != nil {
+			return nil, err
+		}
+		body = plain
+	} else {
+		n := blockCount(rec.Meta.Size)
+		body = make([]byte, 0, rec.Meta.Size)
+		for i := 0; i < n; i++ {
+			plain, err := p.readBlock(ctx, bucket, key, rec, i)
+			if err != nil {
+				return nil, err
+			}
+			body = append(body, plain...)
+		}
 	}
-
-	n := blockCount(rec.Meta.Size)
-	body := make([]byte, 0, rec.Meta.Size)
-	for i := 0; i < n; i++ {
-		blk, ok, err := p.storageFor(ctx).Get(ctx, []byte(blockKey(bucket, key, rec.Meta.VersionID, i)))
-		if err != nil {
-			return nil, err
+	if int64(len(body)) != rec.Meta.Size {
+		return nil, fmt.Errorf("object: %s/%s version %s size mismatch: got %d bytes, meta says %d (corrupt)", bucket, key, rec.Meta.VersionID, len(body), rec.Meta.Size)
+	}
+	if rec.Meta.ETag != "" {
+		sum := sha256.Sum256(body)
+		if hex.EncodeToString(sum[:]) != rec.Meta.ETag {
+			return nil, fmt.Errorf("object: %s/%s version %s ETag/checksum mismatch (corrupt)", bucket, key, rec.Meta.VersionID)
 		}
-		if !ok {
-			return nil, ErrObjectNotFound
-		}
-		plain, err := p.unsealBlock(ctx, bucket, key, rec.Meta.VersionID, i, blk)
-		if err != nil {
-			return nil, err
-		}
-		body = append(body, plain...)
 	}
 	return body, nil
+}
+
+// readBlock fetches, unseals, decompresses (archive class), and
+// length-verifies one block.
+func (p *Plugin) readBlock(ctx context.Context, bucket, key string, rec versionRecord, i int) ([]byte, error) {
+	blk, ok, err := p.storageFor(ctx).Get(ctx, []byte(blockKey(bucket, key, rec.Meta.VersionID, i)))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrObjectNotFound
+	}
+	plain, err := p.unsealBlock(ctx, bucket, key, rec.Meta.VersionID, i, blk)
+	if err != nil {
+		return nil, err
+	}
+	if rec.Compressed {
+		gr, err := gzip.NewReader(bytes.NewReader(plain))
+		if err != nil {
+			return nil, fmt.Errorf("object: decompress block %d: %w", i, err)
+		}
+		plain, err = io.ReadAll(gr)
+		if err != nil {
+			return nil, fmt.Errorf("object: decompress block %d: %w", i, err)
+		}
+	}
+	want := int64(rangeBlockSize)
+	if rem := rec.Meta.Size - int64(i)*rangeBlockSize; rem < want {
+		want = rem
+	}
+	if int64(len(plain)) != want {
+		return nil, fmt.Errorf("object: block %d of %s/%s length %d, want %d (corrupt)", i, bucket, key, len(plain), want)
+	}
+	return plain, nil
 }
 
 func (p *Plugin) GetObject(ctx context.Context, bucket, key, versionID string) (_ io.ReadCloser, _ api.ObjectMeta, err error) {
@@ -566,6 +733,14 @@ func (p *Plugin) DeleteObject(ctx context.Context, bucket, key, versionID string
 		}()
 	}
 
+	if err := validateBucket(bucket); err != nil {
+		return err
+	}
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	rec, err := p.getVersionRecord(ctx, bucket, key, versionID)
 	if err != nil {
 		return err
@@ -577,15 +752,39 @@ func (p *Plugin) DeleteObject(ctx context.Context, bucket, key, versionID string
 	}
 
 	vID := rec.Meta.VersionID
-	ops := []api.BatchOp{
-		{Delete: true, Entry: api.Entry{Key: []byte(objectVersionDataKey(bucket, key, vID))}},
-		{Delete: true, Entry: api.Entry{Key: []byte(objectVersionMetaKey(bucket, key, vID))}},
+	// Delete every key of this version (meta + all blocks), not just
+	// meta: blocks must be reclaimed.
+	verPrefix := objectPrefix(bucket) + escapeSeg(key) + "/v/" + vID + "/"
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(verPrefix))
+	if err != nil {
+		return err
 	}
-	if versionID == "" {
+	var ops []api.BatchOp
+	for it.Next() {
+		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: append([]byte(nil), it.Key()...)}})
+	}
+	if err := it.Err(); err != nil {
+		it.Close()
+		return err
+	}
+	it.Close()
+	// Latest pointer: remove it if it points at the deleted version
+	// (whether addressed as latest or by explicit versionID), so a
+	// deleted latest is never still readable.
+	if latest, err := p.getVersionRecord(ctx, bucket, key, ""); err == nil && latest.Meta.VersionID == vID {
 		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: []byte(objectLatestKey(bucket, key))}})
 	}
-	if err := p.storageFor(ctx).Batch(ctx, ops); err != nil {
-		return err
+	if rec.StoredViaErasure && p.erasure != nil {
+		if deleter, ok := p.erasure.(api.ShardDeleter); ok {
+			if err := deleter.DeleteShards(ctx, objectVersionDataKey(bucket, key, vID)); err != nil {
+				return err
+			}
+		}
+	}
+	if len(ops) > 0 {
+		if err := p.storageFor(ctx).Batch(ctx, ops); err != nil {
+			return err
+		}
 	}
 	p.publish(ctx, api.TopicObjectDelete, map[string]any{"bucket": bucket, "key": key, "version_id": vID})
 	return nil
@@ -611,32 +810,110 @@ func (p *Plugin) ListObjects(ctx context.Context, bucket, prefix string) (_ []ap
 			end()
 		}()
 	}
-
-	scanPrefix := objectPrefix(bucket) + prefix
-	it, err := p.storageFor(ctx).Scan(ctx, []byte(scanPrefix))
+	page, _, err := p.ListObjectsPage(ctx, bucket, prefix, "", "", 0)
 	if err != nil {
 		return nil, err
 	}
-	defer it.Close()
+	return page.Objects, nil
+}
 
-	var out []api.ObjectMeta
+// ListObjectsPage implements api.ObjectPager.
+func (p *Plugin) ListObjectsPage(ctx context.Context, bucket, prefix, delimiter, startAfter string, maxKeys int) (api.ObjectListPage, []string, error) {
+	if err := validateBucket(bucket); err != nil {
+		return api.ObjectListPage{}, nil, err
+	}
+	if err := p.requireBucket(ctx, bucket); err != nil {
+		return api.ObjectListPage{}, nil, err
+	}
+	scanPrefix := objectPrefix(bucket) + escapeSeg(prefix)
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(scanPrefix))
+	if err != nil {
+		return api.ObjectListPage{}, nil, err
+	}
+	defer it.Close()
+	var all []api.ObjectMeta
 	for it.Next() {
-		// Suffix test on the iterator's key bytes directly: string(it.Key())
-		// costs one heap allocation PER scanned key, and a bucket whose
-		// objects carry versions (or erasure blocks) scans several keys per
-		// object just to keep the ONE "/latest" record per object — so this
-		// loop is the allocation source for large-versioned listings. The
-		// iterator reuses its key buffer, so nothing is retained here.
 		if !bytes.HasSuffix(it.Key(), latestSuffixBytes) {
 			continue
 		}
 		var rec versionRecord
 		if err := json.Unmarshal(it.Value(), &rec); err != nil {
-			return nil, err
+			return api.ObjectListPage{}, nil, fmt.Errorf("object: corrupt latest record at %s: %w", it.Key(), err)
+		}
+		if startAfter != "" && rec.Meta.Key <= startAfter {
+			continue
+		}
+		all = append(all, rec.Meta)
+	}
+	if err := it.Err(); err != nil {
+		return api.ObjectListPage{}, nil, err
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Key < all[j].Key })
+	var common []string
+	if delimiter != "" {
+		seen := map[string]bool{}
+		var filtered []api.ObjectMeta
+		for _, m := range all {
+			rest := strings.TrimPrefix(m.Key, prefix)
+			if idx := strings.Index(rest, delimiter); idx >= 0 {
+				cp := prefix + rest[:idx+len(delimiter)]
+				if !seen[cp] {
+					seen[cp] = true
+					common = append(common, cp)
+				}
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		all = filtered
+	}
+	page := api.ObjectListPage{Objects: all}
+	if maxKeys > 0 && len(all) > maxKeys {
+		page.Objects = all[:maxKeys]
+		page.NextToken = all[maxKeys-1].Key
+	}
+	return page, common, nil
+}
+
+// ListObjectVersions implements api.ObjectPager (all versions, newest
+// first per key by CreatedAt).
+func (p *Plugin) ListObjectVersions(ctx context.Context, bucket, prefix string) ([]api.ObjectMeta, error) {
+	if err := validateBucket(bucket); err != nil {
+		return nil, err
+	}
+	if err := p.requireBucket(ctx, bucket); err != nil {
+		return nil, err
+	}
+	scanPrefix := objectPrefix(bucket) + escapeSeg(prefix)
+	it, err := p.storageFor(ctx).Scan(ctx, []byte(scanPrefix))
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var out []api.ObjectMeta
+	for it.Next() {
+		if !bytes.HasSuffix(it.Key(), []byte("/meta")) || bytes.Contains(it.Key(), []byte("/mp/")) {
+			continue
+		}
+		var rec versionRecord
+		if err := json.Unmarshal(it.Value(), &rec); err != nil {
+			continue // not a version record (bucket meta lives elsewhere)
+		}
+		if rec.Meta.VersionID == "" || !strings.HasPrefix(rec.Meta.Key, prefix) {
+			continue
 		}
 		out = append(out, rec.Meta)
 	}
-	return out, it.Err()
+	if err := it.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Key != out[j].Key {
+			return out[i].Key < out[j].Key
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
 }
 
 // objectLatestSuffix is the "/latest" terminator of objectLatestKey, kept
@@ -644,9 +921,30 @@ func (p *Plugin) ListObjects(ctx context.Context, bucket, prefix string) (_ []ap
 var latestSuffixBytes = []byte("/latest")
 
 func (p *Plugin) PutRetention(ctx context.Context, bucket, key string, policy api.RetentionPolicy) error {
+	if policy.Mode != "" && policy.Mode != api.LockGovernance && policy.Mode != api.LockCompliance {
+		return fmt.Errorf("object: invalid lock mode %q", policy.Mode)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	rec, err := p.getVersionRecord(ctx, bucket, key, "")
 	if err != nil {
 		return err
+	}
+	cur := rec.Retention
+	// COMPLIANCE retention cannot be stripped or shortened while active,
+	// and a legal hold under compliance cannot be removed. This is the
+	// S3 Object Lock rule; unknown modes were already rejected above
+	// (previously they silently behaved as governance).
+	if cur.Mode == api.LockCompliance && locked(cur) {
+		if policy.Mode != api.LockCompliance {
+			return ErrObjectLocked
+		}
+		if policy.RetainUntil.Before(cur.RetainUntil) {
+			return ErrObjectLocked
+		}
+		if cur.LegalHold && !policy.LegalHold {
+			return ErrObjectLocked
+		}
 	}
 	rec.Retention = policy
 	buf, err := json.Marshal(rec)
@@ -661,6 +959,14 @@ func (p *Plugin) PutRetention(ctx context.Context, bucket, key string, policy ap
 }
 
 func (p *Plugin) SetLifecycle(ctx context.Context, bucket string, rules []api.LifecycleRule) error {
+	for _, r := range rules {
+		if r.ExpireAfter < 0 || r.TransitionAfter < 0 {
+			return fmt.Errorf("object: lifecycle durations must not be negative")
+		}
+		if r.TransitionAfter > 0 && r.TransitionClass == "" {
+			return fmt.Errorf("object: lifecycle transition requires a transition class")
+		}
+	}
 	if err := p.requireBucket(ctx, bucket); err != nil {
 		return err
 	}
@@ -701,7 +1007,7 @@ func (p *Plugin) runLifecycleOnce(ctx context.Context) {
 		if !strings.HasSuffix(k, "/lc") {
 			continue
 		}
-		bucket := strings.TrimPrefix(strings.TrimSuffix(k, "/lc"), "b/")
+		bucket := unescapeSeg(strings.TrimPrefix(strings.TrimSuffix(k, "/lc"), "b/"))
 		buckets[bucket] = true
 	}
 	it.Close()
@@ -735,20 +1041,80 @@ func (p *Plugin) applyLifecycle(ctx context.Context, bucket string) {
 				continue
 			}
 			if rule.ExpireAfter > 0 && now.Sub(o.CreatedAt) >= rule.ExpireAfter {
-				// DeleteObject itself enforces retention/legal-hold — an
-				// object under active lock is correctly left alone here.
-				if err := p.DeleteObject(ctx, bucket, o.Key, "", false); err != nil && p.log != nil {
-					p.log.Warn("object: lifecycle expire skipped", "bucket", bucket, "key", o.Key, "err", err)
+				// Expire every version, not just latest. DeleteObject
+				// enforces retention/legal-hold per version.
+				versions, err := p.ListObjectVersions(ctx, bucket, o.Key)
+				if err == nil {
+					for _, v := range versions {
+						if v.Key != o.Key {
+							continue
+						}
+						if err := p.DeleteObject(ctx, bucket, o.Key, v.VersionID, false); err != nil && p.log != nil {
+							p.log.Warn("object: lifecycle expire skipped", "bucket", bucket, "key", o.Key, "version", v.VersionID, "err", err)
+						}
+					}
 				}
+				continue
 			}
-			// TransitionAfter/TransitionClass: logged only for now — there
-			// is a single storage backend in this rework, so there is no
-			// second storage class to actually move data to yet.
-			if rule.TransitionAfter > 0 && rule.TransitionClass != "" && now.Sub(o.CreatedAt) >= rule.TransitionAfter && p.log != nil {
-				p.log.Info("object: lifecycle transition due (no-op, single storage class)", "bucket", bucket, "key", o.Key, "class", rule.TransitionClass)
+			if rule.TransitionAfter > 0 && rule.TransitionClass != "" && now.Sub(o.CreatedAt) >= rule.TransitionAfter {
+				if err := p.transitionObject(ctx, bucket, o.Key, rule.TransitionClass); err != nil && p.log != nil {
+					p.log.Warn("object: lifecycle transition failed", "bucket", bucket, "key", o.Key, "err", err)
+				}
 			}
 		}
 	}
+}
+
+// transitionObject really transitions the latest version to a storage
+// class: archive-ish classes gzip-compress every block in place and set
+// Compressed + StorageClass on the version record; other classes just
+// relabel. Idempotent for an already-transitioned object.
+func (p *Plugin) transitionObject(ctx context.Context, bucket, key, class string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec, err := p.getVersionRecord(ctx, bucket, key, "")
+	if err != nil {
+		return err
+	}
+	if rec.Meta.StorageClass == class {
+		return nil
+	}
+	archive := strings.Contains(strings.ToUpper(class), "ARCHIVE") ||
+		strings.Contains(strings.ToUpper(class), "GLACIER") ||
+		strings.Contains(strings.ToUpper(class), "COLD")
+	var ops []api.BatchOp
+	if archive && !rec.Compressed && !rec.StoredViaErasure {
+		for i := 0; i < blockCount(rec.Meta.Size); i++ {
+			plain, err := p.readBlock(ctx, bucket, key, rec, i)
+			if err != nil {
+				return err
+			}
+			var buf bytes.Buffer
+			gw := gzip.NewWriter(&buf)
+			if _, err := gw.Write(plain); err != nil {
+				return err
+			}
+			if err := gw.Close(); err != nil {
+				return err
+			}
+			sealed, err := p.sealBlock(ctx, bucket, key, rec.Meta.VersionID, i, buf.Bytes())
+			if err != nil {
+				return err
+			}
+			ops = append(ops, api.BatchOp{Entry: api.Entry{Key: []byte(blockKey(bucket, key, rec.Meta.VersionID, i)), Value: sealed}})
+		}
+		rec.Compressed = true
+	}
+	rec.Meta.StorageClass = class
+	buf, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	ops = append(ops,
+		api.BatchOp{Entry: api.Entry{Key: []byte(objectLatestKey(bucket, key)), Value: buf}},
+		api.BatchOp{Entry: api.Entry{Key: []byte(objectVersionMetaKey(bucket, key, rec.Meta.VersionID)), Value: buf}},
+	)
+	return p.storageFor(ctx).Batch(ctx, ops)
 }
 
 // --- head / range / copy ---
@@ -798,28 +1164,17 @@ func (p *Plugin) GetObjectRange(ctx context.Context, bucket, key, versionID stri
 
 	var buf bytes.Buffer
 	for i := firstBlock; i <= lastBlock; i++ {
-		blk, ok, err := p.storageFor(ctx).Get(ctx, []byte(blockKey(bucket, key, rec.Meta.VersionID, i)))
-		if err != nil {
-			return nil, api.ObjectMeta{}, err
-		}
-		if !ok {
-			return nil, api.ObjectMeta{}, ErrObjectNotFound
-		}
-		// Decrypting only the blocks actually read (not the whole object)
-		// is what keeps this O(range) instead of O(size) even with
-		// encryption enabled — see sealBlock/unsealBlock's doc comment.
-		plain, err := p.unsealBlock(ctx, bucket, key, rec.Meta.VersionID, i, blk)
+		plain, err := p.readBlock(ctx, bucket, key, rec, i)
 		if err != nil {
 			return nil, api.ObjectMeta{}, err
 		}
 		buf.Write(plain)
 	}
-
 	lo := firstBlockOffset
 	hi := lo + (end - start + 1)
 	out := buf.Bytes()
 	if hi > int64(len(out)) {
-		hi = int64(len(out))
+		return nil, api.ObjectMeta{}, fmt.Errorf("object: range read short: got %d bytes (corrupt)", len(out))
 	}
 	return io.NopCloser(bytes.NewReader(out[lo:hi])), rec.Meta, nil
 }
@@ -836,7 +1191,7 @@ func (p *Plugin) CopyObject(ctx context.Context, srcBucket, srcKey, srcVersionID
 // --- multipart upload ---
 
 func multipartPrefix(bucket, key, uploadID string) string {
-	return objectPrefix(bucket) + key + "/mp/" + uploadID + "/"
+	return objectPrefix(bucket) + escapeSeg(key) + "/mp/" + uploadID + "/"
 }
 func multipartInitKey(bucket, key, uploadID string) string {
 	return multipartPrefix(bucket, key, uploadID) + "init"
@@ -854,7 +1209,10 @@ func (p *Plugin) InitiateMultipart(ctx context.Context, bucket, key string) (str
 	if err := p.requireBucket(ctx, bucket); err != nil {
 		return "", err
 	}
-	uploadID := newVersionID()
+	uploadID, err := newVersionID()
+	if err != nil {
+		return "", err
+	}
 	buf, err := json.Marshal(multipartInit{ContentType: "application/octet-stream", CreatedAt: time.Now().UTC()})
 	if err != nil {
 		return "", err
@@ -877,6 +1235,9 @@ func (p *Plugin) requireMultipart(ctx context.Context, bucket, key, uploadID str
 }
 
 func (p *Plugin) UploadPart(ctx context.Context, bucket, key, uploadID string, partNumber int, r io.Reader) (string, error) {
+	if partNumber < 1 || partNumber > 10000 {
+		return "", fmt.Errorf("object: part number %d out of range 1..10000", partNumber)
+	}
 	if err := p.requireMultipart(ctx, bucket, key, uploadID); err != nil {
 		return "", err
 	}
@@ -896,8 +1257,19 @@ func (p *Plugin) CompleteMultipart(ctx context.Context, bucket, key, uploadID st
 	if err := p.requireMultipart(ctx, bucket, key, uploadID); err != nil {
 		return api.ObjectMeta{}, err
 	}
+	if len(parts) == 0 {
+		return api.ObjectMeta{}, fmt.Errorf("object: complete multipart with no parts")
+	}
 	sorted := append([]api.PartInfo(nil), parts...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PartNumber < sorted[j].PartNumber })
+	for i, part := range sorted {
+		if part.PartNumber < 1 || part.PartNumber > 10000 {
+			return api.ObjectMeta{}, fmt.Errorf("object: part number %d out of range 1..10000", part.PartNumber)
+		}
+		if i > 0 && sorted[i-1].PartNumber == part.PartNumber {
+			return api.ObjectMeta{}, fmt.Errorf("object: duplicate part %d in complete multipart", part.PartNumber)
+		}
+	}
 
 	var body bytes.Buffer
 	for _, part := range sorted {
@@ -919,7 +1291,9 @@ func (p *Plugin) CompleteMultipart(ctx context.Context, bucket, key, uploadID st
 	if err != nil {
 		return api.ObjectMeta{}, err
 	}
-	p.cleanupMultipart(ctx, bucket, key, uploadID)
+	if err := p.cleanupMultipart(ctx, bucket, key, uploadID); err != nil {
+		return meta, fmt.Errorf("object: multipart cleanup after complete: %w", err)
+	}
 	return meta, nil
 }
 
@@ -927,29 +1301,36 @@ func (p *Plugin) AbortMultipart(ctx context.Context, bucket, key, uploadID strin
 	if err := p.requireMultipart(ctx, bucket, key, uploadID); err != nil {
 		return err
 	}
-	p.cleanupMultipart(ctx, bucket, key, uploadID)
-	return nil
+	return p.cleanupMultipart(ctx, bucket, key, uploadID)
 }
 
-func (p *Plugin) cleanupMultipart(ctx context.Context, bucket, key, uploadID string) {
+func (p *Plugin) cleanupMultipart(ctx context.Context, bucket, key, uploadID string) error {
 	prefix := multipartPrefix(bucket, key, uploadID)
 	it, err := p.storageFor(ctx).Scan(ctx, []byte(prefix))
 	if err != nil {
-		return
+		return err
 	}
 	defer it.Close()
 	var ops []api.BatchOp
 	for it.Next() {
 		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: append([]byte(nil), it.Key()...)}})
 	}
-	if len(ops) > 0 {
-		_ = p.storageFor(ctx).Batch(ctx, ops)
+	if err := it.Err(); err != nil {
+		return err
 	}
+	if len(ops) > 0 {
+		return p.storageFor(ctx).Batch(ctx, ops)
+	}
+	return nil
 }
 
 func (p *Plugin) publish(ctx context.Context, topic string, payload any) {
 	if p.events == nil {
 		return
+	}
+	if m, ok := payload.(map[string]any); ok {
+		tenant, _ := api.TenantFromContext(ctx)
+		m["tenant"] = tenant
 	}
 	p.events.Publish(ctx, api.Event{Topic: topic, Source: p.Name(), Payload: payload})
 }
@@ -972,22 +1353,34 @@ func (p *Plugin) Watch(ctx context.Context, prefix string) (<-chan api.ChangeEve
 	if p.events == nil {
 		return nil, nil, errors.New("object: no event bus available to watch")
 	}
-
+	watchTenant, _ := api.TenantFromContext(ctx)
 	out := make(chan api.ChangeEvent, 16)
 	var closeOnce sync.Once
+	var mu sync.RWMutex
+	closed := false
 
 	deliver := func(ctx context.Context, ev api.Event) {
 		m, _ := ev.Payload.(map[string]any)
 		bucket, _ := m["bucket"].(string)
 		key, _ := m["key"].(string)
+		tenant, _ := m["tenant"].(string)
+		if tenant != watchTenant {
+			return
+		}
 		full := bucket + "/" + key
 		if !strings.HasPrefix(full, prefix) {
 			return
 		}
 		ce := api.ChangeEvent{Topic: ev.Topic, Key: full, Deleted: ev.Topic == api.TopicObjectDelete}
+		mu.RLock()
+		defer mu.RUnlock()
+		if closed {
+			return
+		}
 		select {
 		case out <- ce:
-		case <-ctx.Done():
+		default:
+			p.watchDropped.Add(1)
 		}
 	}
 
@@ -998,7 +1391,10 @@ func (p *Plugin) Watch(ctx context.Context, prefix string) (<-chan api.ChangeEve
 		closeOnce.Do(func() {
 			putSub.Unsubscribe()
 			delSub.Unsubscribe()
+			mu.Lock()
+			closed = true
 			close(out)
+			mu.Unlock()
 		})
 	}
 
@@ -1011,7 +1407,9 @@ func (p *Plugin) Watch(ctx context.Context, prefix string) (<-chan api.ChangeEve
 }
 
 var (
-	_ api.Plugin        = (*Plugin)(nil)
-	_ api.ObjectService = (*Plugin)(nil)
-	_ api.Watchable     = (*Plugin)(nil)
+	_ api.Plugin                   = (*Plugin)(nil)
+	_ api.ObjectService            = (*Plugin)(nil)
+	_ api.Watchable                = (*Plugin)(nil)
+	_ api.ConditionalObjectService = (*Plugin)(nil)
+	_ api.ObjectPager              = (*Plugin)(nil)
 )

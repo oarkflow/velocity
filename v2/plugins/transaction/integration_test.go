@@ -286,7 +286,7 @@ func TestCrossPluginTx_GenuineAtomicityUnderPartialFailure(t *testing.T) {
 	// Poison the secret's version-1 record key so the single underlying
 	// Batch call fails entirely.
 	backend.mu.Lock()
-	backend.poison = "secret/order:3:token/v/1"
+	backend.poison = "secret2/b3JkZXI6Mzp0b2tlbg/v/1"
 	backend.mu.Unlock()
 
 	if err := tx.Commit(ctx); err == nil {

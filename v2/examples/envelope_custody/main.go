@@ -82,10 +82,13 @@ func main() {
 	fmt.Printf("exported %d bytes\n", exported.Len())
 	exportedBytes := append([]byte(nil), exported.Bytes()...)
 
-	imported, err := svc.Import(ctx, bytes.NewReader(exportedBytes))
-	must(err)
-	fmt.Printf("imported envelope id=%s custody entries=%d inline matches=%v\n",
-		imported.ID, len(imported.Custody), bytes.Equal(imported.Inline, env.Inline))
+	// Importing over an existing ID is refused: custody must never be
+	// overwritten or rolled back by a re-import (v2.1 hardening).
+	if _, err := svc.Import(ctx, bytes.NewReader(exportedBytes)); err != nil {
+		fmt.Printf("re-import over existing id: REJECTED as expected (%v)\n", err)
+	} else {
+		log.Fatal("re-import over existing envelope was accepted — custody could be rolled back")
+	}
 
 	fmt.Println("\n=== Tamper rejection on Import ===")
 	tampered := append([]byte(nil), exportedBytes...)

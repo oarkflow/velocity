@@ -45,7 +45,11 @@ type SandboxOptions struct {
 	// killed for exceeding it, only the captured buffer is capped),
 	// so a runaway process can't exhaust memory. Zero means a sane
 	// implementation-defined default.
-	MaxOutputBytes int
+	MaxOutputBytes   int
+	MaxCPUSeconds    int
+	MaxMemoryBytes   int64
+	MaxProcesses     int
+	MaxFileSizeBytes int64
 }
 
 // SandboxResult is what Run returns.

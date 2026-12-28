@@ -92,6 +92,37 @@ func (t *tenantScope) Snapshot(ctx context.Context) (api.Snapshot, error) {
 // plugin's own Stop() may actually close it.
 func (t *tenantScope) Close() error { return nil }
 
+// Capability forwarding: tenant scoping must not silently drop the
+// backend's optional fast paths (it did: tenant reads paid conversions
+// and lost expiry visibility).
+func (t *tenantScope) GetString(ctx context.Context, key string) ([]byte, bool, error) {
+	scoped := string(t.prefix) + key
+	if sk, ok := t.backend.(api.StringKeyedGetter); ok {
+		return sk.GetString(ctx, scoped)
+	}
+	return t.backend.Get(ctx, []byte(scoped))
+}
+
+func (t *tenantScope) GetInto(ctx context.Context, key string, dst []byte) ([]byte, bool, error) {
+	scoped := string(t.prefix) + key
+	if bg, ok := t.backend.(api.BufferGetter); ok {
+		return bg.GetInto(ctx, scoped, dst)
+	}
+	v, found, err := t.backend.Get(ctx, []byte(scoped))
+	if err != nil || !found {
+		return dst[:0], found, err
+	}
+	return append(dst[:0], v...), true, nil
+}
+
+func (t *tenantScope) GetWithExpiry(ctx context.Context, key []byte) ([]byte, bool, int64, error) {
+	if eg, ok := t.backend.(api.ExpiryGetter); ok {
+		return eg.GetWithExpiry(ctx, t.scopeKey(key))
+	}
+	v, found, err := t.backend.Get(ctx, t.scopeKey(key))
+	return v, found, 0, err
+}
+
 var _ api.StorageBackend = (*tenantScope)(nil)
 
 type tenantIterator struct {
@@ -99,7 +130,15 @@ type tenantIterator struct {
 	stripLen int
 }
 
-func (i *tenantIterator) Next() bool    { return i.it.Next() }
+func (i *tenantIterator) Next() bool { return i.it.Next() }
+
+// ExpiresAt forwards api.ExpiryIterator when the backend provides it.
+func (i *tenantIterator) ExpiresAt() int64 {
+	if ei, ok := i.it.(api.ExpiryIterator); ok {
+		return ei.ExpiresAt()
+	}
+	return 0
+}
 func (i *tenantIterator) Key() []byte   { return i.it.Key()[i.stripLen:] }
 func (i *tenantIterator) Value() []byte { return i.it.Value() }
 func (i *tenantIterator) Err() error    { return i.it.Err() }

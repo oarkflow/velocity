@@ -2,10 +2,15 @@ package replication
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,7 +19,7 @@ import (
 
 const (
 	dialTimeout    = 5 * time.Second
-	maxFrameLen    = 64 * 1024 * 1024 // 64MB
+	maxFrameLen    = 16 * 1024 * 1024
 	poolSizePerAdr = 4
 )
 
@@ -76,8 +81,10 @@ func (p *connPool) close() {
 // The sender ID is threaded through so OnReceive's handler can report
 // which node.NodeInfo the payload came from without a separate handshake.
 type Transport struct {
-	selfID   string
-	bindAddr string
+	selfID               string
+	bindAddr             string
+	token                string
+	allowUnauthenticated bool
 
 	mu       sync.RWMutex
 	listener net.Listener
@@ -110,10 +117,36 @@ func NewTransport(selfID, bindAddr string) *Transport {
 }
 
 // Start begins listening for inbound connections.
+func (t *Transport) SetToken(token string, allowUnauth bool) {
+	t.token = token
+	t.allowUnauthenticated = allowUnauth
+}
+func validatePeerAddress(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || port == "" {
+		return fmt.Errorf("replication: invalid peer address %q", addr)
+	}
+	if strings.EqualFold(host, "metadata.google.internal") {
+		return fmt.Errorf("replication: metadata address refused")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return fmt.Errorf("replication: peer address %q refused", addr)
+		}
+	}
+	return nil
+}
 func (t *Transport) Start() error {
+	if err := refuseNonLoopback("replication", t.bindAddr, t.token != "", t.allowUnauthenticated); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", t.bindAddr)
 	if err != nil {
 		return fmt.Errorf("replication: transport listen on %s: %w", t.bindAddr, err)
+	}
+	if !listenerIsLoopback(ln) && t.token == "" && !t.allowUnauthenticated {
+		ln.Close()
+		return refuseNonLoopback("replication", ln.Addr().String(), false, false)
 	}
 	t.mu.Lock()
 	t.listener = ln
@@ -183,6 +216,16 @@ func (t *Transport) getPool(address string) *connPool {
 
 // Send implements api.ReplicationTransport.
 func (t *Transport) Send(ctx context.Context, target api.NodeInfo, payload []byte) error {
+	if err := validatePeerAddress(target.Address); err != nil {
+		return err
+	}
+	if t.token != "" {
+		mac := hmac.New(sha256.New, []byte(t.token))
+		mac.Write([]byte(t.selfID))
+		mac.Write([]byte{0})
+		mac.Write(payload)
+		payload = append(append([]byte(nil), payload...), []byte("\n"+hex.EncodeToString(mac.Sum(nil)))...)
+	}
 	pool := t.getPool(target.Address)
 	conn, err := pool.get()
 	if err != nil {
@@ -258,6 +301,25 @@ func (t *Transport) handleConn(conn net.Conn) {
 		senderID, payload, err := readFrame(conn)
 		if err != nil {
 			return
+		}
+		if senderID == "" || len(senderID) > 128 {
+			continue
+		}
+		if t.token != "" {
+			idx := strings.LastIndex(string(payload), "\n")
+			if idx < 0 {
+				continue
+			}
+			body, macHex := payload[:idx], string(payload[idx+1:])
+			mac := hmac.New(sha256.New, []byte(t.token))
+			mac.Write([]byte(senderID))
+			mac.Write([]byte{0})
+			mac.Write(body)
+			expect := hex.EncodeToString(mac.Sum(nil))
+			if subtle.ConstantTimeCompare([]byte(macHex), []byte(expect)) != 1 {
+				continue
+			}
+			payload = body
 		}
 
 		t.handlerMu.RLock()

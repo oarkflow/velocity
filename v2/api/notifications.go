@@ -9,6 +9,8 @@ type NotificationRule struct {
 	Topic      string
 	WebhookURL string
 	Enabled    bool
+	Secret     string // optional per-rule HMAC signing secret (never logged)
+	TenantID   string // if set, only events for this tenant (payload tenant_id) match
 }
 
 // NotificationService is the surface plugins/notifications exposes,

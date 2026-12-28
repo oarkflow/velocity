@@ -1,4 +1,4 @@
-# Velocity v2 Architecture
+# Velocity v2.1.0 Architecture
 
 Velocity v2 is a full plugin/microkernel rework of the v1 storage engine
 (which stays untouched at the repo root — v2 lives entirely under `v2/` as
@@ -165,10 +165,16 @@ extensible" concretely means for this rework:
    service (for a direct call) or `Events().Subscribe` their topics (for
    an observer relationship, per (d)) — prefer subscribe unless you
    genuinely need a synchronous return value.
-4. Construct it in `cmd/velocityd/main.go`'s `allPlugins()`.
-5. Add an entry for it to a manifest (`v2/config/velocityd.example.bcl`
-   or your own), with `"enabled": true` and whatever config it reads via
-   `k.Config().Scoped(pluginName)`.
+4. Register a descriptor: call `kernel.RegisterDescriptor(...)` from your
+   package `init()` (name, version, API version, provides, dependencies,
+   strict config schema, factory, capabilities) and add one blank import
+   in the binary that should ship it (`cmd/velocityd/plugins.go` /
+   `cmd/velocity/plugins.go`). Built-ins register the same way via
+   `internal/bootstrap`. No fork, no kernel change.
+5. Add an entry for it to a manifest (`config/velocityd.example.bcl`
+   or your own), with `enabled true` and whatever config it reads via
+   `k.Config().Scoped(pluginName)`. Unknown keys/wrong types are boot
+   errors. Run `conformance.RunPluginTests` against your factory.
 
 That's it. No kernel change, no change to any other plugin. A minimal
 deployment (see `v2/config/velocityd.minimal.bcl`, which enables only
@@ -178,18 +184,22 @@ exact same binary.
 
 ## (f) What this deliberately does not solve
 
-`replication` provides gossip-style cluster membership, consistent-hash
-key routing, and best-effort asynchronous, **eventually-consistent**
-replication — the same honest scope v1 had. There is **no
-consensus/quorum protocol** (no Raft, no Paxos) anywhere in this rework,
-and adding one was explicitly out of scope for this pass. Do not describe
-this system as providing linearizable multi-node writes or as
-"distributed fault-tolerant" without that caveat — a future consensus
-layer, if built, would be its own plugin sitting on top of
-`ClusterMembership`/`ReplicationTransport`, not a kernel change.
+`replication` provides gossip membership and asynchronous replication
+that applies writes with per-key last-writer-wins (clock-skew sensitive,
+no anti-entropy yet). `raft` provides Raft consensus with authenticated
+RPC and persist-before-ack, but membership is not joint consensus and
+there is no InstallSnapshot/ReadIndex yet — do not describe multi-node
+writes as linearizable without those caveats.
 
-Similarly, `auth-jwt` requires an explicit signing secret and refuses to
-boot without one — this closes a critical finding from v1's own pentest
+The operations platform (`operation`/`workflow`/`queue`/`scheduler`/
+`pubsub`/`webhook`/`subprocess`/`wasmactivity`) sits on the same plugin
+contract; see `docs/OPERATIONS.md`. Real WASM execution is refused until
+a runtime dependency is added — sandbox-exec is the supported activity
+path, never faked.
+
+Similarly, `auth-jwt` requires a secret or `secret_file` and refuses to
+boot without one (no shipped known secret; loopback binds by default and
+non-loopback without auth is refused) — this closes a critical finding from v1's own pentest
 suite (a default JWT secret that allowed admin-token forgery) — but no
 plugin in this tree has been through an independent security review;
 treat everything here as a structural improvement over v1's specific

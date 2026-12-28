@@ -162,13 +162,10 @@ func TestTypeMismatchErrorDistinguishedFromNotFound(t *testing.T) {
 		t.Fatalf("expected ErrTypeMismatch, got %v", err)
 	}
 
-	// Treats an object as an array.
-	_, _, err = p.Get(ctx, "doc", "obj.0")
-	if err == nil {
-		t.Fatalf("expected type-mismatch error treating object as array, got nil")
-	}
-	if !errors.Is(err, ErrTypeMismatch) {
-		t.Fatalf("expected ErrTypeMismatch, got %v", err)
+	// Numeric segment on an object is an object key (missing here), not
+	// an array-index type mismatch.
+	if _, ok, err := p.Get(ctx, "doc", "obj.0"); err != nil || ok {
+		t.Fatalf("numeric object key: ok=%v err=%v, want not-found", ok, err)
 	}
 
 	// Set: treats a leaf as an object (adding a nested field to a string value).

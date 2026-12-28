@@ -76,6 +76,10 @@ func unmarshalRowReference(data string) (api.Row, error) {
 	if err := json.Unmarshal([]byte(data), &row); err != nil {
 		return row, err
 	}
+	// v2.1: integral JSON numbers decode as exact int64, not float64.
+	for k, v := range row {
+		row[k] = normalizeJSONNumber(v)
+	}
 	return row, nil
 }
 

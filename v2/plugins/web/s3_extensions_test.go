@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
@@ -294,15 +295,17 @@ func TestBearerAuth_StillWorksAlongsideSigV4Config(t *testing.T) {
 // SigV4 auth path in requireAuth against a real, correctly-signed
 // request — matching exactly what plugins/s3auth.Verify checks.
 func signRequestForTest(r *http.Request, accessKey, secretKey string) {
-	const amzDate = "20250101T000000Z"
-	const dateStamp = "20250101"
+	now := time.Now().UTC()
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
 	const region = "us-east-1"
 	const service = "s3"
 
 	r.Header.Set("X-Amz-Date", amzDate)
+	r.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
 	r.Header.Set("Host", r.Host)
 
-	signedHeaders := []string{"host", "x-amz-date"}
+	signedHeaders := []string{"host", "x-amz-content-sha256", "x-amz-date"}
 	canonicalURI := r.URL.Path
 	if canonicalURI == "" {
 		canonicalURI = "/"
@@ -321,7 +324,7 @@ func signRequestForTest(r *http.Request, accessKey, secretKey string) {
 		"", // no query string in these tests
 		canonicalHeaders.String(),
 		strings.Join(signedHeaders, ";"),
-		"UNSIGNED-PAYLOAD",
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 	}, "\n")
 
 	credentialScope := dateStamp + "/" + region + "/" + service + "/aws4_request"

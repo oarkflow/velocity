@@ -2,125 +2,175 @@ package sql
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
-
-	sqlparser "github.com/oarkflow/sqlparser"
-	"github.com/oarkflow/sqlparser/ast"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
 
-// tx implements api.Tx. Writes made through Exec are applied to the
-// underlying KVService immediately (so Query within the same Tx sees its
-// own uncommitted writes "for free," since it reads the same store), while
-// a compensating undo log is recorded for every mutation. Commit simply
-// discards that log (the writes are already durable); Rollback replays it
-// in reverse to restore prior state.
+// Transactions.
 //
-// This gives real, testable commit/rollback semantics, but — because
-// writes land in the shared KVService immediately rather than being
-// buffered until Commit — it does NOT provide isolation from concurrent
-// readers/writers outside this Tx: another caller can observe a change
-// before this transaction commits, and two concurrent Tx mutating the same
-// rows are not serialized against each other. That is an explicit,
-// documented limitation of this first pass, not an oversight.
+// A tx is an undo log over the KV store: each statement executes
+// immediately (and atomically — a failed statement leaves no partial
+// writes and does not poison the transaction), recording before-image
+// undo closures. Rollback replays them in reverse, each with its own
+// statement context (tenant). SAVEPOINT / ROLLBACK TO / RELEASE work.
+//
+// Isolation, stated plainly: no snapshot isolation, no cross-statement
+// locking. Statements see the latest data plus their own writes;
+// concurrent transactions on the same rows are last-writer-wins and a
+// rollback may restore a before-image over a concurrent commit.
+// Statement atomicity within one Engine IS guaranteed (writer mutex).
 type tx struct {
-	mu   sync.Mutex
-	eng  *Engine
-	undo []undoFn
-	done bool
+	eng *Engine
 
-	// lastCtx is the ctx from the most recent Exec/Query call, captured
-	// because api.Tx.Rollback() takes no ctx parameter of its own but
-	// still needs to replay undo operations against the SAME KVService
-	// call path Exec used — including any tenant scoping carried in ctx
-	// (see api.WithTenant/TenantFromContext). Using context.Background()
-	// here instead would replay undos against the GLOBAL keyspace even
-	// when the original writes were tenant-scoped, silently failing to
-	// undo them (and potentially touching unrelated global-keyspace data
-	// under a colliding key) — a real bug this field fixes, not a
-	// hypothetical one. Defaults to context.Background() only for the
-	// degenerate case of a Rollback with nothing ever staged.
-	lastCtx context.Context
+	mu         sync.Mutex
+	undos      []txUndo
+	savepoints map[string]int
+	done       bool
+	tenantCtx  context.Context
 }
 
-func newTx(eng *Engine) *tx {
-	return &tx{eng: eng, lastCtx: context.Background()}
+type txUndo struct {
+	ctx  context.Context
+	undo undoFn
 }
 
 var _ api.Tx = (*tx)(nil)
 
-func (t *tx) Exec(ctx context.Context, query string, args ...any) (int64, error) {
+func newTx(e *Engine, ctx context.Context) *tx {
+	return &tx{eng: e, savepoints: map[string]int{}, tenantCtx: ctx}
+}
+
+func (t *tx) recordUndos(ctx context.Context, undos []undoFn) {
+	if len(undos) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, u := range undos {
+		t.undos = append(t.undos, txUndo{ctx: ctx, undo: u})
+	}
+}
+
+func (t *tx) checkActive() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.done {
-		return 0, errors.New("sql: transaction already committed or rolled back")
+		return fmt.Errorf("sql: transaction already finished")
 	}
-	t.lastCtx = ctx
-	parseMu.Lock()
-	stmt, err := sqlparser.ParseStatement(query)
-	if err != nil {
-		parseMu.Unlock()
-		return 0, fmt.Errorf("sql: parse error: %w", err)
+	return nil
+}
+
+func (t *tx) Exec(ctx context.Context, query string, args ...any) (int64, error) {
+	if err := t.checkActive(); err != nil {
+		return 0, err
 	}
-	n, undos, err := execStatement(ctx, t.eng.kv, stmt, args)
-	parseMu.Unlock()
+	n, _, undos, err := t.eng.runStatement(ctx, query, args, false, t)
 	if err != nil {
 		return 0, err
 	}
-	t.undo = append(t.undo, undos...)
+	t.recordUndos(ctx, undos)
 	return n, nil
 }
 
 func (t *tx) Query(ctx context.Context, query string, args ...any) ([]api.Row, error) {
+	if err := t.checkActive(); err != nil {
+		return nil, err
+	}
+	_, rs, undos, err := t.eng.runStatement(ctx, query, args, true, t)
+	if err != nil {
+		return nil, err
+	}
+	t.recordUndos(ctx, undos)
+	return rs.rows(), nil
+}
+
+// QueryOrdered preserves column order/duplicates (driver path).
+func (t *tx) QueryOrdered(ctx context.Context, query string, args ...any) (*api.SQLResult, error) {
+	if err := t.checkActive(); err != nil {
+		return nil, err
+	}
+	_, rs, undos, err := t.eng.runStatement(ctx, query, args, true, t)
+	if err != nil {
+		return nil, err
+	}
+	t.recordUndos(ctx, undos)
+	return rs.toAPI(), nil
+}
+
+func (t *tx) savepoint(name string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.done {
-		return nil, errors.New("sql: transaction already committed or rolled back")
+	t.savepoints[name] = len(t.undos)
+}
+
+func (t *tx) releaseSavepoint(name string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.savepoints[name]; !ok {
+		return fmt.Errorf("sql: no such savepoint: %q", name)
 	}
-	parseMu.Lock()
-	defer parseMu.Unlock()
-	stmt, err := sqlparser.ParseStatement(query)
-	if err != nil {
-		return nil, fmt.Errorf("sql: parse error: %w", err)
-	}
-	sel, ok := stmt.(*ast.SelectStmt)
+	delete(t.savepoints, name)
+	return nil
+}
+
+func (t *tx) rollbackToSavepoint(ctx context.Context, name string) error {
+	t.mu.Lock()
+	mark, ok := t.savepoints[name]
 	if !ok {
-		return nil, fmt.Errorf("sql: Query only accepts SELECT statements, got %T", stmt)
+		t.mu.Unlock()
+		return fmt.Errorf("sql: no such savepoint: %q", name)
 	}
-	return selectRows(ctx, t.eng.kv, sel, args, nil)
+	pending := t.undos[mark:]
+	t.undos = t.undos[:mark]
+	t.mu.Unlock()
+	var firstErr error
+	for i := len(pending) - 1; i >= 0; i-- {
+		if err := pending[i].undo(pending[i].ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (t *tx) Commit() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.done {
-		return errors.New("sql: transaction already committed or rolled back")
+		t.mu.Unlock()
+		return fmt.Errorf("sql: transaction already finished")
 	}
 	t.done = true
-	t.undo = nil
-	return nil
+	ctx := t.tenantCtx
+	t.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return t.eng.runHooks(ctx, api.SQLHookEvent{Kind: "commit"})
 }
 
 func (t *tx) Rollback() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.done {
-		return errors.New("sql: transaction already committed or rolled back")
+		t.mu.Unlock()
+		return fmt.Errorf("sql: transaction already finished")
 	}
 	t.done = true
-	ctx := t.lastCtx
+	pending := t.undos
+	t.undos = nil
+	ctx := t.tenantCtx
+	t.mu.Unlock()
 	var firstErr error
-	for i := len(t.undo) - 1; i >= 0; i-- {
-		if t.undo[i] == nil {
-			continue
-		}
-		if err := t.undo[i](ctx); err != nil && firstErr == nil {
+	for i := len(pending) - 1; i >= 0; i-- {
+		if err := pending[i].undo(pending[i].ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	t.undo = nil
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := t.eng.runHooks(ctx, api.SQLHookEvent{Kind: "rollback"}); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	return firstErr
 }

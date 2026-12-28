@@ -16,7 +16,7 @@ import (
 // source on range-scan and streamed SELECT benchmarks (reflect.unsafe_New
 // ≈17% of all allocation sites in the SQL WHERE benchmark). Rows written
 // by this engine are flat objects whose values are exactly the SQL value
-// types (strings, float64 numbers, bools, null), so a hand-tuned parser
+// types (strings, int64/float64 numbers, bools, null), so a hand-tuned parser
 // covers the overwhelming majority with a fraction of the work:
 //
 //	one pre-sized map + ONE shared backing buffer ("arena") for ALL the
@@ -46,6 +46,11 @@ func decodeRowJSON(data []byte) (api.Row, error) {
 		// writer): exactly what json.Unmarshal used to do.
 		var row api.Row
 		err := json.Unmarshal(data, &row)
+		if err == nil {
+			for k, v := range row {
+				row[k] = normalizeJSONNumber(v)
+			}
+		}
 		return row, err
 	}
 	i++ // past '{'
@@ -88,6 +93,9 @@ func decodeRowJSON(data []byte) (api.Row, error) {
 			if err := json.Unmarshal(data, &colonRow); err != nil {
 				return nil, err
 			}
+			for k, v := range colonRow {
+				colonRow[k] = normalizeJSONNumber(v)
+			}
 			return colonRow, nil
 		}
 		i = skipWS(data, ni)
@@ -123,7 +131,7 @@ func decodeRowJSON(data []byte) (api.Row, error) {
 			if err := json.Unmarshal(data[i:end], &anyv); err != nil {
 				return nil, err
 			}
-			row[key] = anyv
+			row[key] = normalizeJSONNumber(anyv)
 			i = end
 		default:
 			return nil, rowJSONErr(data)
@@ -339,9 +347,24 @@ func scanJSONScalar(data []byte, i int) (v any, ni int, ok bool) {
 				}
 				break
 			}
-			f, err := strconv.ParseFloat(string(data[i:j]), 64)
+			lit := string(data[i:j])
+			// Exact integer preservation (Phase A): integer literals
+			// that fit in int64 decode as int64, never float64, so
+			// values above 2^53 round-trip exactly.
+			if isIntegerLiteral(lit) {
+				if n, err := strconv.ParseInt(lit, 10, 64); err == nil {
+					return n, j, true
+				}
+			}
+			f, err := strconv.ParseFloat(lit, 64)
 			if err != nil {
 				return nil, i, false // matches json.Unmarshal's number error
+			}
+			// Integral floats normalize to int64 (JSON encoding of
+			// float64(1000) is "1000" — the distinction is already
+			// lost at write time; schema type restores REAL on read).
+			if v := normalizeJSONNumber(f); v != nil {
+				return v, j, true
 			}
 			return f, j, true
 		}
@@ -397,4 +420,48 @@ func scanComposite(data []byte, i int) (ni int, ok bool) {
 		}
 	}
 	return len(data), false
+}
+
+// isIntegerLiteral reports whether lit is a JSON integer (no fraction
+// or exponent).
+func isIntegerLiteral(lit string) bool {
+	for i := 0; i < len(lit); i++ {
+		c := lit[i]
+		if c == '.' || c == 'e' || c == 'E' {
+			return false
+		}
+	}
+	return len(lit) > 0
+}
+
+// normalizeJSONNumber converts float64 integral values produced by
+// encoding/json fallbacks into int64 when exactly representable in the
+// safe range, and recurses into nested structures. Values written by
+// this engine as int64 are preserved by the fast path; this covers
+// nested JSON columns.
+func normalizeJSONNumber(v any) any {
+	switch t := v.(type) {
+	case float64:
+		if t == float64(int64(t)) && t >= -9.007199254740992e15 && t <= 9.007199254740992e15 {
+			return int64(t)
+		}
+		return t
+	case json.Number:
+		if n, err := t.Int64(); err == nil {
+			return n
+		}
+		f, _ := t.Float64()
+		return f
+	case map[string]any:
+		for k, e := range t {
+			t[k] = normalizeJSONNumber(e)
+		}
+		return t
+	case []any:
+		for i, e := range t {
+			t[i] = normalizeJSONNumber(e)
+		}
+		return t
+	}
+	return v
 }

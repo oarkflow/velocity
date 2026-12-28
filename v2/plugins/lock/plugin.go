@@ -18,6 +18,9 @@ package lock
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -46,7 +49,8 @@ type Plugin struct {
 	// expected to be infrequent and short, so one mutex is not a
 	// meaningful bottleneck; a striped map would be a natural follow-up if
 	// profiling ever shows otherwise.
-	mu sync.Mutex
+	mu       sync.Mutex
+	fenceSeq int64
 }
 
 // NewPlugin constructs the lock plugin. kvDep selects which plugin's
@@ -85,96 +89,139 @@ var _ api.LockService = (*Plugin)(nil)
 
 func lockKey(key string) string { return keyPrefix + key }
 
-func (p *Plugin) currentExpiry(ctx context.Context, key string) (time.Time, bool, error) {
-	val, ok, err := p.kv.Get(ctx, lockKey(key))
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	if !ok {
-		return time.Time{}, false, nil
-	}
-	exp, err := time.Parse(time.RFC3339Nano, string(val))
-	if err != nil {
-		return time.Time{}, false, fmt.Errorf("lock: corrupt expiry for %q: %w", key, err)
-	}
-	return exp, true, nil
+type lockRecord struct {
+	Owner   string    `json:"owner"`
+	Fence   int64     `json:"fence"`
+	Expires time.Time `json:"expires"`
 }
 
-// Acquire returns ErrLockAlreadyAcquired immediately if key is already
-// held and not yet expired; it does not block or retry.
+func (p *Plugin) currentRecord(ctx context.Context, key string) (lockRecord, bool, error) {
+	val, ok, err := p.kv.Get(ctx, lockKey(key))
+	if err != nil {
+		return lockRecord{}, false, err
+	}
+	if !ok {
+		return lockRecord{}, false, nil
+	}
+	var rec lockRecord
+	if err := json.Unmarshal(val, &rec); err == nil && rec.Owner != "" {
+		return rec, true, nil
+	}
+	// legacy bare expiry: treat as held by unknown owner (cannot be released by handle)
+	exp, err := time.Parse(time.RFC3339Nano, string(val))
+	if err != nil {
+		return lockRecord{}, false, fmt.Errorf("lock: corrupt lock value for %q", key)
+	}
+	return lockRecord{Owner: "legacy-unknown", Expires: exp}, true, nil
+}
 func (p *Plugin) Acquire(ctx context.Context, key string, ttl time.Duration) (api.LockHandle, error) {
+	if key == "" {
+		return nil, fmt.Errorf("lock: key required")
+	}
+	if ttl <= 0 {
+		return nil, fmt.Errorf("lock: ttl must be positive")
+	}
+	if ttl > 24*time.Hour {
+		return nil, fmt.Errorf("lock: ttl exceeds 24h")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	exp, held, err := p.currentExpiry(ctx, key)
+	rec, held, err := p.currentRecord(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	if held && time.Now().Before(exp) {
+	if held && time.Now().Before(rec.Expires) {
 		return nil, ErrLockAlreadyAcquired
 	}
-
-	newExp := time.Now().Add(ttl)
-	if err := p.kv.Put(ctx, lockKey(key), []byte(newExp.Format(time.RFC3339Nano))); err != nil {
-		return nil, fmt.Errorf("lock: acquire: %w", err)
+	ownerBytes := make([]byte, 16)
+	if _, err := rand.Read(ownerBytes); err != nil {
+		return nil, err
 	}
-	return &handle{p: p, key: key}, nil
+	owner := hex.EncodeToString(ownerBytes)
+	p.fenceSeq++
+	fence := p.fenceSeq
+	if rec.Fence >= fence {
+		fence = rec.Fence + 1
+		p.fenceSeq = fence
+	}
+	newRec := lockRecord{Owner: owner, Fence: fence, Expires: time.Now().Add(ttl)}
+	data, _ := json.Marshal(newRec)
+	// Use KV TTL when available so expired locks self-clean.
+	if err := p.kv.PutWithTTL(ctx, lockKey(key), data, ttl); err != nil {
+		// fallback plain Put
+		if err2 := p.kv.Put(ctx, lockKey(key), data); err2 != nil {
+			return nil, fmt.Errorf("lock: acquire: %w", err2)
+		}
+	}
+	return &handle{p: p, key: key, owner: owner, fence: fence}, nil
 }
-
 func (p *Plugin) IsLocked(ctx context.Context, key string) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	exp, held, err := p.currentExpiry(ctx, key)
+	rec, held, err := p.currentRecord(ctx, key)
 	if err != nil {
 		return false, err
 	}
-	return held && time.Now().Before(exp), nil
+	return held && time.Now().Before(rec.Expires), nil
 }
-
-func (p *Plugin) release(ctx context.Context, key string) error {
+func (p *Plugin) release(ctx context.Context, key, owner string, fence int64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	exp, held, err := p.currentExpiry(ctx, key)
+	rec, held, err := p.currentRecord(ctx, key)
 	if err != nil {
 		return err
 	}
 	if !held {
 		return ErrLockNotHeld
 	}
-	if time.Now().After(exp) {
+	if rec.Owner != owner || rec.Fence != fence {
+		return fmt.Errorf("lock: stale holder cannot release lock held by another owner")
+	}
+	if time.Now().After(rec.Expires) {
 		return ErrLockExpired
 	}
 	return p.kv.Delete(ctx, lockKey(key))
 }
-
-func (p *Plugin) renew(ctx context.Context, key string, ttl time.Duration) error {
+func (p *Plugin) renew(ctx context.Context, key, owner string, fence int64, ttl time.Duration) error {
+	if ttl <= 0 {
+		return fmt.Errorf("lock: ttl must be positive")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	exp, held, err := p.currentExpiry(ctx, key)
+	rec, held, err := p.currentRecord(ctx, key)
 	if err != nil {
 		return err
 	}
 	if !held {
 		return ErrLockNotHeld
 	}
-	if time.Now().After(exp) {
+	if rec.Owner != owner || rec.Fence != fence {
+		return fmt.Errorf("lock: stale holder cannot renew lock held by another owner")
+	}
+	if time.Now().After(rec.Expires) {
 		return ErrLockExpired
 	}
-	newExp := time.Now().Add(ttl)
-	return p.kv.Put(ctx, lockKey(key), []byte(newExp.Format(time.RFC3339Nano)))
+	rec.Expires = time.Now().Add(ttl)
+	data, _ := json.Marshal(rec)
+	if err := p.kv.PutWithTTL(ctx, lockKey(key), data, ttl); err != nil {
+		return p.kv.Put(ctx, lockKey(key), data)
+	}
+	return nil
 }
 
-// handle is the api.LockHandle returned by Acquire.
 type handle struct {
-	p   *Plugin
-	key string
+	p     *Plugin
+	key   string
+	owner string
+	fence int64
 }
 
-func (h *handle) Release(ctx context.Context) error { return h.p.release(ctx, h.key) }
+func (h *handle) Release(ctx context.Context) error { return h.p.release(ctx, h.key, h.owner, h.fence) }
 func (h *handle) Renew(ctx context.Context, ttl time.Duration) error {
-	return h.p.renew(ctx, h.key, ttl)
+	return h.p.renew(ctx, h.key, h.owner, h.fence, ttl)
 }
+func (h *handle) Owner() string       { return h.owner }
+func (h *handle) FencingToken() int64 { return h.fence }
 
 var _ api.LockHandle = (*handle)(nil)
+var _ api.FencingLockHandle = (*handle)(nil)

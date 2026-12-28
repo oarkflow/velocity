@@ -1,5 +1,7 @@
 // Command velocity is the Velocity v2 embedded CLI: it boots the same
-// kernel + plugin set as cmd/velocityd for the duration of a single
+// kernel + plugin set as cmd/velocityd (minus the web/resp/scheduler
+// server plugins, which a one-shot command must not bind or fire) for
+// the duration of a single
 // command invocation (boot, run one command, graceful shutdown), then
 // exits — there is no server, no client/server round trip. This mirrors
 // v1's cmd/velocity design where the CLI used the DB directly in-process.
@@ -17,15 +19,16 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/oarkflow/velocity/v2/api"
-	"github.com/oarkflow/velocity/v2/internal/bootstrap"
 	"github.com/oarkflow/velocity/v2/kernel"
+	"github.com/oarkflow/velocity/v2/kernel/manifestbcl"
 	"github.com/oarkflow/velocity/v2/plugins/preview"
 )
 
 func main() {
 	app := &cli.Command{
-		Name:  "velocity",
-		Usage: "Velocity v2 embedded CLI (boots the kernel in-process for one command, then exits)",
+		Name:    "velocity",
+		Version: kernel.Version,
+		Usage:   "Velocity v2 embedded CLI (boots the kernel in-process for one command, then exits)",
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:  "manifest",
@@ -48,20 +51,33 @@ func main() {
 	}
 }
 
-// withKernel loads the manifest named by --manifest, boots every plugin
-// bootstrap.AllPlugins() knows about (only the ones the manifest enables
-// actually start), runs fn against the live kernel, then gracefully shuts
+// withKernel loads the manifest named by --manifest, boots the
+// manifest-enabled plugins from the descriptor registry (built-ins via
+// internal/bootstrap, extra plugins via blank imports in plugins.go),
+// runs fn against the live kernel, then gracefully shuts
 // down — regardless of whether fn returned an error — before returning.
 func withKernel(ctx context.Context, cmd *cli.Command, fn func(ctx context.Context, k *kernel.Kernel) error) error {
 	manifestPath := cmd.Root().String("manifest")
 
-	manifest, err := kernel.LoadManifestBCL(manifestPath)
+	manifest, err := manifestbcl.Load(manifestPath)
 	if err != nil {
 		return fmt.Errorf("loading manifest %q: %w", manifestPath, err)
 	}
 
+	// Embedded CLI: never bind server sockets for a one-shot command.
+	// Booting web/resp here made every CLI invocation fail while the
+	// daemon was running (address in use) and briefly exposed servers
+	// the operator never asked for. Scheduler is also disabled so a
+	// one-shot command cannot fire scheduled operations.
+	for i := range manifest.Plugins {
+		switch manifest.Plugins[i].Name {
+		case "web", "resp", "scheduler":
+			manifest.Plugins[i].Enabled = false
+		}
+	}
+
 	k := kernel.New(manifest)
-	if err := k.Boot(ctx, bootstrap.AllPlugins(manifest), manifest.Enabled()); err != nil {
+	if err := k.BootRegistered(ctx); err != nil {
 		return fmt.Errorf("booting kernel: %w", err)
 	}
 

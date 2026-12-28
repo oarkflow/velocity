@@ -52,8 +52,14 @@ type Plugin struct {
 	mu sync.RWMutex
 
 	allowedCommands      []string
+	allowedResolved      map[string]bool
+	allowedWorkRoots     []string
 	defaultTimeout       time.Duration
 	defaultMaxOutputByte int
+	maxCPUSeconds        int
+	maxMemoryBytes       int64
+	maxProcesses         int
+	maxFileSizeBytes     int64
 
 	// osSandboxTool is the absolute path to a discovered macOS sandbox-exec
 	// binary, or "" if unavailable/not on darwin. Detected once, in Init.
@@ -79,21 +85,70 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	cfg := k.Config().Scoped(pluginName)
 	p.allowedCommands = parseAllowedCommands(cfg)
 	p.defaultTimeout = cfg.Duration("default_timeout", 30*time.Second)
-	p.defaultMaxOutputByte = cfg.Int("default_max_output_bytes", 1<<20) // 1MiB
+	if p.defaultTimeout <= 0 || p.defaultTimeout > 10*time.Minute {
+		return fmt.Errorf("sandbox: default_timeout must be >0 and <=10m")
+	}
+	p.defaultMaxOutputByte = cfg.Int("default_max_output_bytes", 1<<20)
+	if p.defaultMaxOutputByte <= 0 || p.defaultMaxOutputByte > 64<<20 {
+		return fmt.Errorf("sandbox: default_max_output_bytes must be >0 and <=64MiB")
+	}
+	p.maxCPUSeconds = cfg.Int("max_cpu_seconds", 60)
+	p.maxMemoryBytes = int64(cfg.Int("max_memory_mb", 512)) << 20
+	p.maxProcesses = cfg.Int("max_processes", 64)
+	p.maxFileSizeBytes = int64(cfg.Int("max_file_size_mb", 64)) << 20
+	if roots := cfg.Raw()["allowed_workdir_roots"]; roots != nil {
+		switch vv := roots.(type) {
+		case []any:
+			for _, e := range vv {
+				if str, ok := e.(string); ok {
+					p.allowedWorkRoots = append(p.allowedWorkRoots, str)
+				}
+			}
+		case []string:
+			p.allowedWorkRoots = vv
+		case string:
+			p.allowedWorkRoots = strings.Split(vv, ",")
+		}
+	}
+	// Resolve allowlist entries ONCE to canonical paths. Bare names resolve
+	// via PATH at Init; later /tmp/evil/echo cannot match "echo".
+	p.allowedResolved = map[string]bool{}
+	for _, entry := range p.allowedCommands {
+		resolved, err := resolveCommandPath(entry)
+		if err != nil {
+			return fmt.Errorf("sandbox: allowed_commands entry %q cannot be resolved: %w", entry, err)
+		}
+		p.allowedResolved[resolved] = true
+		if p.log != nil && isDangerousCommand(resolved) {
+			p.log.Warn("sandbox: allowlisting interpreter/shell/network tool effectively grants broad access", "command", resolved)
+		}
+	}
 
 	// Detect a real OS-level sandbox tool once. macOS uses sandbox-exec,
 	// Linux uses bubblewrap (bwrap) — absence of either (or running on a
 	// platform with neither, e.g. Windows) just means SandboxModeRestricted,
 	// never a failure to boot.
+	// Only trusted system paths — never PATH lookup (planted bwrap attack).
 	switch runtime.GOOS {
 	case "darwin":
-		if path, err := exec.LookPath("sandbox-exec"); err == nil {
-			p.osSandboxTool = path
+		for _, cand := range []string{"/usr/bin/sandbox-exec"} {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				p.osSandboxTool = cand
+			}
 		}
 	case "linux":
-		if path, err := exec.LookPath("bwrap"); err == nil {
-			p.bwrapTool = path
+		for _, cand := range []string{"/usr/bin/bwrap", "/bin/bwrap"} {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				p.bwrapTool = cand
+				break
+			}
 		}
+	}
+	if p.bwrapTool != "" && !probeBwrap(p.bwrapTool) {
+		if p.log != nil {
+			p.log.Warn("sandbox: bwrap present but probe failed (namespaces unavailable?); falling back to restricted-env-only", "tool", p.bwrapTool)
+		}
+		p.bwrapTool = ""
 	}
 	// Windows (and any other platform) has no OS-level sandbox wired up
 	// here — real equivalents exist (Job Objects, AppContainer) but are a
@@ -174,40 +229,69 @@ func parseAllowedCommands(cfg api.PluginConfig) []string {
 // specify the matching rule: an allowlist entry matches if it equals the
 // resolved absolute path, OR the resolved path's basename, OR the
 // caller-supplied name verbatim.
-func (p *Plugin) resolveAllowed(name string) (string, error) {
-	p.mu.RLock()
-	allowed := p.allowedCommands
-	p.mu.RUnlock()
-
-	if len(allowed) == 0 {
-		return "", fmt.Errorf("sandbox: no commands allowlisted (configure allowed_commands before calling Run)")
-	}
-
-	var resolved string
+func resolveCommandPath(name string) (string, error) {
+	var pth string
 	if strings.ContainsRune(name, '/') || filepath.IsAbs(name) {
 		abs, err := filepath.Abs(name)
 		if err != nil {
-			return "", fmt.Errorf("sandbox: resolving path %q: %w", name, err)
+			return "", err
 		}
-		if _, err := os.Stat(abs); err != nil {
-			return "", fmt.Errorf("sandbox: command %q not found: %w", name, err)
-		}
-		resolved = abs
+		pth = abs
 	} else {
 		lp, err := exec.LookPath(name)
 		if err != nil {
-			return "", fmt.Errorf("sandbox: command %q not found on PATH: %w", name, err)
+			return "", err
 		}
-		resolved = lp
+		abs, err := filepath.Abs(lp)
+		if err != nil {
+			return "", err
+		}
+		pth = abs
 	}
-
-	base := filepath.Base(resolved)
-	for _, a := range allowed {
-		if a == resolved || a == base || a == name {
-			return resolved, nil
+	if real, err := filepath.EvalSymlinks(pth); err == nil {
+		pth = real
+	}
+	st, err := os.Stat(pth)
+	if err != nil {
+		return "", err
+	}
+	if st.IsDir() || st.Mode()&0o111 == 0 {
+		return "", fmt.Errorf("not executable")
+	}
+	return pth, nil
+}
+func isDangerousCommand(pth string) bool {
+	switch filepath.Base(pth) {
+	case "sh", "bash", "zsh", "env", "python", "python3", "perl", "ruby", "node", "curl", "wget", "nc", "socat":
+		return true
+	}
+	return false
+}
+func (p *Plugin) resolveAllowed(name string) (string, error) {
+	p.mu.RLock()
+	allowed := p.allowedResolved
+	raw := p.allowedCommands
+	p.mu.RUnlock()
+	if len(raw) == 0 {
+		return "", fmt.Errorf("sandbox: no commands allowlisted (configure allowed_commands before calling Run)")
+	}
+	resolved, err := resolveCommandPath(name)
+	if err != nil {
+		return "", fmt.Errorf("sandbox: command %q not found: %w", name, err)
+	}
+	// If Init didn't run (tests constructing directly), resolve entries now.
+	if len(allowed) == 0 {
+		allowed = map[string]bool{}
+		for _, e := range raw {
+			if r, err := resolveCommandPath(e); err == nil {
+				allowed[r] = true
+			}
 		}
 	}
-	return "", fmt.Errorf("sandbox: command %q is not on the allowlist", name)
+	if !allowed[resolved] {
+		return "", fmt.Errorf("sandbox: command %q (resolved %q) is not on the allowlist", name, resolved)
+	}
+	return resolved, nil
 }
 
 // limitWriter caps how many bytes it retains, discarding (but still
@@ -245,12 +329,16 @@ func (w *limitWriter) Write(p []byte) (int, error) {
 // writing only within workDir), while leaving network access denied
 // (there is no "allow network*" rule) and process creation outside the
 // target confined by the default deny.
-func sandboxExecProfile(workDir string) string {
+func sandboxExecProfile(workDir string, resolved ...string) string {
+	execPath := ""
+	if len(resolved) > 0 {
+		execPath = resolved[0]
+	}
 	return fmt.Sprintf(`(version 1)
 (deny default)
 (allow process-fork)
-(allow process-exec)
-(allow file-read*)
+(allow process-exec (literal %q))
+(allow file-read* (subpath "/usr/lib") (subpath "/System/Library") (subpath "/usr/share") (subpath %q) (literal %q))
 (allow file-write* (subpath %q))
 (allow file-write-data (literal "/dev/null"))
 (allow file-write-data (literal "/dev/stdout"))
@@ -258,7 +346,7 @@ func sandboxExecProfile(workDir string) string {
 (allow sysctl-read)
 (allow mach-lookup)
 (allow signal (target self))
-`, workDir)
+`, execPath, workDir, execPath, workDir)
 }
 
 // standardBwrapROBindCandidates lists the typical FHS paths a dynamically
@@ -314,6 +402,9 @@ func buildBwrapArgs(workDir string, roBinds []string, targetCmd string, targetAr
 		"--bind", workDir, workDir,
 		"--chdir", workDir,
 		"--unshare-net",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--new-session",
 		"--die-with-parent",
 		"--",
 		targetCmd,
@@ -354,6 +445,12 @@ func (p *Plugin) Run(ctx context.Context, name string, args []string, opts api.S
 	}
 	if cleanupWorkDir {
 		defer os.RemoveAll(workDir)
+	} else {
+		validated, err := p.validateWorkDir(workDir)
+		if err != nil {
+			return api.SandboxResult{}, err
+		}
+		workDir = validated
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -363,7 +460,51 @@ func (p *Plugin) Run(ctx context.Context, name string, args []string, opts api.S
 	// process's real environment.
 	env := make([]string, 0, len(opts.Env))
 	for k, v := range opts.Env {
+		if !validEnvKey(k) {
+			return api.SandboxResult{}, fmt.Errorf("sandbox: invalid env key %q", k)
+		}
+		if isDeniedEnvKey(k) {
+			return api.SandboxResult{}, fmt.Errorf("sandbox: env key %q is denied (loader injection)", k)
+		}
 		env = append(env, k+"="+v)
+	}
+	// resource limits (opts override config defaults)
+	cpuSecs := opts.MaxCPUSeconds
+	if cpuSecs <= 0 {
+		cpuSecs = p.maxCPUSeconds
+	}
+	memBytes := opts.MaxMemoryBytes
+	if memBytes <= 0 {
+		memBytes = p.maxMemoryBytes
+	}
+	maxProcs := opts.MaxProcesses
+	if maxProcs <= 0 {
+		maxProcs = p.maxProcesses
+	}
+	fileBytes := opts.MaxFileSizeBytes
+	if fileBytes <= 0 {
+		fileBytes = p.maxFileSizeBytes
+	}
+	// Wrap with prlimit when available (Linux util-linux, trusted path).
+	effectiveCmd, effectiveArgs := resolved, args
+	if prlimit := trustedPrlimit(); prlimit != "" && runtime.GOOS == "linux" {
+		var lim []string
+		if cpuSecs > 0 {
+			lim = append(lim, fmt.Sprintf("--cpu=%d", cpuSecs))
+		}
+		if memBytes > 0 {
+			lim = append(lim, fmt.Sprintf("--as=%d", memBytes))
+		}
+		if maxProcs > 0 {
+			lim = append(lim, fmt.Sprintf("--nproc=%d", maxProcs))
+		}
+		if fileBytes > 0 {
+			lim = append(lim, fmt.Sprintf("--fsize=%d", fileBytes))
+		}
+		if len(lim) > 0 {
+			effectiveArgs = append(append(lim, "--", resolved), args...)
+			effectiveCmd = prlimit
+		}
 	}
 
 	mode := api.SandboxModeRestricted
@@ -376,20 +517,22 @@ func (p *Plugin) Run(ctx context.Context, name string, args []string, opts api.S
 
 	switch {
 	case osTool != "":
-		profile := sandboxExecProfile(workDir)
-		fullArgs := append([]string{"-p", profile, resolved}, args...)
+		profile := sandboxExecProfile(workDir, resolved)
+		fullArgs := append([]string{"-p", profile, effectiveCmd}, effectiveArgs...)
 		cmd = exec.CommandContext(runCtx, osTool, fullArgs...)
 		mode = api.SandboxModeOSLevel
 	case bwrap != "":
 		roBinds := existingPaths(standardBwrapROBindCandidates())
-		bwrapArgs := buildBwrapArgs(workDir, roBinds, resolved, args)
+		bwrapArgs := buildBwrapArgs(workDir, roBinds, effectiveCmd, effectiveArgs)
 		cmd = exec.CommandContext(runCtx, bwrap, bwrapArgs...)
 		mode = api.SandboxModeOSLevel
 	default:
-		cmd = exec.CommandContext(runCtx, resolved, args...)
+		cmd = exec.CommandContext(runCtx, effectiveCmd, effectiveArgs...)
 	}
 	cmd.Env = env
 	cmd.Dir = workDir
+	setProcessGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
 
 	stdout := &limitWriter{limit: maxOutput}
 	stderr := &limitWriter{limit: maxOutput}
@@ -438,6 +581,70 @@ func errorsAsExitError(err error, target **exec.ExitError) bool {
 	return false
 }
 
+func validEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i, c := range k {
+		if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+func isDeniedEnvKey(k string) bool {
+	u := strings.ToUpper(k)
+	return strings.HasPrefix(u, "LD_") || strings.HasPrefix(u, "DYLD_") || u == "GODEBUG"
+}
+func trustedPrlimit() string {
+	for _, cand := range []string{"/usr/bin/prlimit", "/bin/prlimit"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+func (p *Plugin) validateWorkDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("sandbox: WorkDir %q: %w", dir, err)
+	}
+	st, err := os.Stat(real)
+	if err != nil || !st.IsDir() {
+		return "", fmt.Errorf("sandbox: WorkDir %q is not a directory", dir)
+	}
+	for _, bad := range []string{"/", "/etc", "/usr", "/bin", "/sbin", "/var", "/System", "/Library"} {
+		if real == bad {
+			return "", fmt.Errorf("sandbox: WorkDir %q is a system directory, refused", dir)
+		}
+	}
+	roots := p.allowedWorkRoots
+	if len(roots) == 0 {
+		roots = []string{os.TempDir()}
+		if cwd, err := os.Getwd(); err == nil {
+			roots = append(roots, cwd)
+		}
+	}
+	for _, root := range roots {
+		rabs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		if rreal, err := filepath.EvalSymlinks(rabs); err == nil {
+			rabs = rreal
+		}
+		if real == rabs || strings.HasPrefix(real, rabs+string(filepath.Separator)) {
+			return real, nil
+		}
+	}
+	return "", fmt.Errorf("sandbox: WorkDir %q is outside allowed roots %v (configure allowed_workdir_roots)", dir, roots)
+}
+
 // RunWithSecrets implements api.SandboxService. Precedence on a name
 // collision: an explicit opts.Env entry WINS over a resolved secret of
 // the same (uppercased) name — the caller's explicit override is
@@ -453,11 +660,30 @@ func (p *Plugin) RunWithSecrets(ctx context.Context, secrets api.SecretService, 
 		if err != nil {
 			return api.SandboxResult{}, fmt.Errorf("sandbox: resolving secret %q: %w", sn, err)
 		}
-		env[strings.ToUpper(sn)] = string(val)
+		key := strings.NewReplacer("-", "_", ".", "_").Replace(strings.ToUpper(sn))
+		if !validEnvKey(key) || isDeniedEnvKey(key) || key == "PATH" {
+			return api.SandboxResult{}, fmt.Errorf("sandbox: secret name %q does not map to a safe env key", sn)
+		}
+		env[key] = string(val)
 	}
 	for k, v := range opts.Env {
 		env[k] = v // explicit opts.Env wins over a same-named secret
 	}
 	opts.Env = env
 	return p.Run(ctx, name, args, opts)
+}
+
+// probeBwrap verifies bwrap can actually create namespaces here; in some
+// containers it exists but fails at runtime, and claiming os-level then
+// failing every Run is worse than honest restricted mode.
+func probeBwrap(tool string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	args := []string{"--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--unshare-net", "--die-with-parent", "/usr/bin/true"}
+	if _, err := os.Stat("/usr/bin/true"); err != nil {
+		args[len(args)-1] = "/bin/true"
+	}
+	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd.Env = []string{}
+	return cmd.Run() == nil
 }

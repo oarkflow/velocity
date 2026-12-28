@@ -2,15 +2,18 @@ package kernel
 
 import (
 	"context"
+	"sort"
 	"sync"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
 
-// eventBus is the default api.EventBus implementation. Publish is
-// synchronous and calls each subscribed handler in turn, with panic
-// recovery per handler so one misbehaving observer plugin cannot take
-// down the publisher or other observers.
+// eventBus is the default api.EventBus: synchronous dispatch in
+// subscription order (deterministic — previously map-random), panic
+// recovery per handler. Authenticated source identity is enforced by
+// the per-plugin facade (facade.go), which overwrites Event.Source
+// with the publishing plugin's name; direct host Publish calls keep
+// the Source they set (the host is trusted).
 type eventBus struct {
 	mu       sync.RWMutex
 	handlers map[string]map[uint64]api.Handler
@@ -26,15 +29,25 @@ type subscription struct {
 	bus   *eventBus
 	topic string
 	id    uint64
+	once  sync.Once
 }
 
 func (s *subscription) Unsubscribe() {
-	s.bus.mu.Lock()
-	defer s.bus.mu.Unlock()
-	delete(s.bus.handlers[s.topic], s.id)
+	s.once.Do(func() {
+		s.bus.mu.Lock()
+		defer s.bus.mu.Unlock()
+		delete(s.bus.handlers[s.topic], s.id)
+	})
 }
 
 func (b *eventBus) Subscribe(topic string, h api.Handler) api.Subscription {
+	if h == nil {
+		// Previously this panicked later, at publish time.
+		h = func(context.Context, api.Event) {}
+		if b.log != nil {
+			b.log.Warn("event subscribe with nil handler ignored", "topic", topic)
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.handlers[topic] == nil {
@@ -53,9 +66,14 @@ func (b *eventBus) Publish(ctx context.Context, ev api.Event) {
 		b.mu.RUnlock()
 		return
 	}
-	handlers := make([]api.Handler, 0, len(topicHandlers))
-	for _, h := range topicHandlers {
-		handlers = append(handlers, h)
+	ids := make([]uint64, 0, len(topicHandlers))
+	for id := range topicHandlers {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	handlers := make([]api.Handler, 0, len(ids))
+	for _, id := range ids {
+		handlers = append(handlers, topicHandlers[id])
 	}
 	b.mu.RUnlock()
 
@@ -64,12 +82,8 @@ func (b *eventBus) Publish(ctx context.Context, ev api.Event) {
 	}
 }
 
-// HasSubscribers reports whether any handler is currently subscribed to
-// topic. It is an optional capability (queried via type assertion by
-// producers like plugins/kv) that lets a hot mutation path skip building
-// its event payload entirely when nobody is listening — payload maps and
-// boxed values were pure per-write garbage on deployments that never
-// enable compliance/notifications/replication.
+// HasSubscribers lets hot paths skip building event payloads when
+// nobody is listening (queried via type assertion by producers).
 func (b *eventBus) HasSubscribers(topic string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()

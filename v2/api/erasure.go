@@ -29,3 +29,8 @@ type ShardStore interface {
 	// is damaged.
 	HealShards(ctx context.Context, id string) error
 }
+
+// ShardDeleter is an OPTIONAL ShardStore capability: remove a shard set.
+type ShardDeleter interface {
+	DeleteShards(ctx context.Context, id string) error
+}

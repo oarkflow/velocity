@@ -3,6 +3,7 @@ package lsm
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 )
 
 // sstableMagic is written at the very end of every SSTable file so
@@ -71,6 +71,59 @@ type sstable struct {
 
 	refs     atomic.Int32
 	obsolete atomic.Bool
+
+	// Block cache: bounded LRU-ish (FIFO eviction) of decompressed
+	// values by offset. Caps: 1024 entries / 16MiB.
+	cacheMu    sync.Mutex
+	cache      map[int64][]byte
+	cacheOrder []int64
+	cacheBytes int64
+}
+
+const (
+	blockCacheMaxEntries = 1024
+	blockCacheMaxBytes   = 16 << 20
+	compressMinBytes     = 1024
+)
+
+func (s *sstable) cacheGet(off int64) ([]byte, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	v, ok := s.cache[off]
+	if !ok {
+		return nil, false
+	}
+	out := make([]byte, len(v))
+	copy(out, v)
+	return out, true
+}
+
+func (s *sstable) cachePut(off int64, v []byte) {
+	if len(v) > blockCacheMaxBytes {
+		return
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.cache == nil {
+		s.cache = make(map[int64][]byte)
+	}
+	if old, ok := s.cache[off]; ok {
+		s.cacheBytes -= int64(len(old))
+	} else {
+		s.cacheOrder = append(s.cacheOrder, off)
+	}
+	cp := make([]byte, len(v))
+	copy(cp, v)
+	s.cache[off] = cp
+	s.cacheBytes += int64(len(cp))
+	for len(s.cacheOrder) > blockCacheMaxEntries || s.cacheBytes > blockCacheMaxBytes {
+		evict := s.cacheOrder[0]
+		s.cacheOrder = s.cacheOrder[1:]
+		if old, ok := s.cache[evict]; ok {
+			s.cacheBytes -= int64(len(old))
+			delete(s.cache, evict)
+		}
+	}
 }
 
 func (s *sstable) ref() { s.refs.Add(1) }
@@ -85,7 +138,9 @@ func (s *sstable) unref() {
 		s.f.Close()
 	}
 	if s.obsolete.Load() {
-		os.Remove(s.path)
+		if err := os.Remove(s.path); err == nil {
+			_ = syncDir(filepath.Dir(s.path))
+		}
 	}
 }
 
@@ -100,9 +155,13 @@ func (s *sstable) retire() {
 // with the given prefix.
 func (s *sstable) keyRange(prefix string) (lo, hi int) {
 	lo = sort.SearchStrings(s.keys, prefix)
-	hi = lo
-	for hi < len(s.keys) && strings.HasPrefix(s.keys[hi], prefix) {
-		hi++
+	if upper, ok := prefixUpperBound(prefix); ok {
+		hi = sort.SearchStrings(s.keys, upper)
+	} else {
+		hi = len(s.keys)
+	}
+	if hi < lo {
+		hi = lo
 	}
 	return lo, hi
 }
@@ -144,8 +203,18 @@ func (sw *sstWriter) add(key string, value []byte, kind recKind, expiresAt int64
 	}
 	// stringAsBytes: no per-record string->[]byte copy — writeRecord and
 	// bloom.add only read the bytes (see its doc comment).
+	// Compression basics: large plain values are gzipped when that
+	// actually shrinks them; kind records the encoding per record.
+	if kind == recPut && len(value) >= compressMinBytes {
+		var buf bytes.Buffer
+		gw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if _, err := gw.Write(value); err == nil && gw.Close() == nil && buf.Len() < len(value) {
+			kind = recPutCompressed
+			value = buf.Bytes()
+		}
+	}
 	r := record{Kind: kind, Key: stringAsBytes(key), Value: value, ExpiresAt: expiresAt}
-	if err := writeRecord(sw.w, sw.hdr[:], r); err != nil {
+	if _, err := writeRecord(sw.w, sw.hdr[:], r); err != nil {
 		sw.err = err
 		return err
 	}
@@ -293,6 +362,9 @@ func openSSTable(path string, seq int64, level int) (*sstable, error) {
 		return nil, fmt.Errorf("lsm: sstable %s has bad magic (corrupt or not an sstable)", path)
 	}
 
+	if indexStart < 0 || bloomStart < indexStart || bloomStart > size-32 || count > uint64(size) {
+		return nil, fmt.Errorf("lsm: sstable %s has corrupt footer offsets/count", path)
+	}
 	indexBuf := make([]byte, bloomStart-indexStart)
 	if _, err := f.ReadAt(indexBuf, indexStart); err != nil {
 		return nil, err
@@ -311,23 +383,35 @@ func openSSTable(path string, seq int64, level int) (*sstable, error) {
 	pos := 0
 	for pos < len(indexBuf) {
 		if pos+21 > len(indexBuf) {
-			break
+			return nil, fmt.Errorf("lsm: sstable %s index truncated", path)
 		}
 		klen := int(binary.BigEndian.Uint32(indexBuf[pos : pos+4]))
 		off := int64(binary.BigEndian.Uint64(indexBuf[pos+4 : pos+12]))
 		kind := recKind(indexBuf[pos+12])
 		expiresAt := int64(binary.BigEndian.Uint64(indexBuf[pos+13 : pos+21]))
 		pos += 21
-		if pos+klen > len(indexBuf) {
-			break
+		if klen > maxRecordField || pos+klen > len(indexBuf) {
+			return nil, fmt.Errorf("lsm: sstable %s index entry corrupt", path)
+		}
+		if !kind.valid() || kind == recBatchCommit || kind == recBatchPut || kind == recBatchDelete {
+			return nil, fmt.Errorf("lsm: sstable %s index has invalid kind %d", path, kind)
+		}
+		if off < 0 || off >= indexStart && count > 0 {
+			return nil, fmt.Errorf("lsm: sstable %s index offset out of range", path)
 		}
 		key := string(indexBuf[pos : pos+klen])
 		pos += klen
+		if _, dup := index[key]; dup {
+			return nil, fmt.Errorf("lsm: sstable %s has duplicate key in index", path)
+		}
+		if len(keys) > 0 && key <= keys[len(keys)-1] {
+			return nil, fmt.Errorf("lsm: sstable %s index keys not strictly sorted", path)
+		}
 		index[key] = sstIndexEntry{offset: off, kind: kind, expiresAt: expiresAt}
 		keys = append(keys, key)
 	}
-	if !sort.StringsAreSorted(keys) {
-		sort.Strings(keys)
+	if uint64(len(keys)) != count {
+		return nil, fmt.Errorf("lsm: sstable %s index count %d != footer count %d", path, len(keys), count)
 	}
 
 	ok = true
@@ -373,6 +457,120 @@ func putScratch(p *[]byte) {
 // readValueAt fetches the record at offset with pread — typically a single
 // syscall (the first read speculatively grabs 512 bytes, enough for small
 // records) — and verifies its checksum.
+// readValueFor reads and verifies the record at ie.offset: checksum,
+// key, kind, and expiry must match the index entry, and the record must
+// lie inside the data section. A mismatch is corruption, reported loudly
+// instead of returning another key's bytes.
+func (s *sstable) readValueFor(key string, ie sstIndexEntry) ([]byte, error) {
+	if v, ok := s.cacheGet(ie.offset); ok {
+		return v, nil
+	}
+	v, err := s.readRecordVerified(key, ie)
+	if err != nil {
+		return nil, err
+	}
+	s.cachePut(ie.offset, v)
+	return v, nil
+}
+
+func (s *sstable) readValueIntoFor(key string, ie sstIndexEntry, dst []byte) ([]byte, error) {
+	// Cache hit: copy out under the cache lock, no allocation.
+	s.cacheMu.Lock()
+	if v, ok := s.cache[ie.offset]; ok {
+		out := append(dst[:0], v...)
+		s.cacheMu.Unlock()
+		return out, nil
+	}
+	s.cacheMu.Unlock()
+	if ie.kind == recPutCompressed {
+		v, err := s.readValueFor(key, ie)
+		if err != nil {
+			return dst[:0], err
+		}
+		return append(dst[:0], v...), nil
+	}
+	// Fast path: pooled speculative read, verified in place, value copied
+	// straight into dst — zero allocations for small records.
+	firstp := getScratch()
+	defer putScratch(firstp)
+	first := *firstp
+	n, err := s.f.ReadAt(first[:], ie.offset)
+	if n < 17 {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return dst[:0], err
+	}
+	kind := recKind(first[0])
+	klen := int(binary.BigEndian.Uint32(first[1:5]))
+	vlen := int(binary.BigEndian.Uint32(first[5:9]))
+	expiresAt := int64(binary.BigEndian.Uint64(first[9:17]))
+	total := 17 + klen + vlen + 4
+	if total > n || ie.offset+int64(total) > s.dataEnd {
+		v, err := s.readValueFor(key, ie)
+		if err != nil {
+			return dst[:0], err
+		}
+		return append(dst[:0], v...), nil
+	}
+	rec := first[:total]
+	if binary.BigEndian.Uint32(rec[total-4:]) != crc32.ChecksumIEEE(rec[:total-4]) {
+		return dst[:0], errors.New("lsm: sstable record checksum mismatch")
+	}
+	if string(rec[17:17+klen]) != key || kind != ie.kind || expiresAt != ie.expiresAt {
+		return dst[:0], errors.New("lsm: sstable record does not match index entry (corrupt)")
+	}
+	out := append(dst[:0], rec[17+klen:17+klen+vlen]...)
+	s.cachePut(ie.offset, out)
+	return out, nil
+}
+
+func (s *sstable) readRecordVerified(key string, ie sstIndexEntry) ([]byte, error) {
+	if ie.offset < 0 || ie.offset >= s.dataEnd {
+		return nil, fmt.Errorf("lsm: sstable record offset %d out of data section", ie.offset)
+	}
+	hdr := make([]byte, 17)
+	if _, err := s.f.ReadAt(hdr, ie.offset); err != nil {
+		return nil, io.ErrUnexpectedEOF
+	}
+	kind := recKind(hdr[0])
+	klen := int64(binary.BigEndian.Uint32(hdr[1:5]))
+	vlen := int64(binary.BigEndian.Uint32(hdr[5:9]))
+	expiresAt := int64(binary.BigEndian.Uint64(hdr[9:17]))
+	if !kind.valid() || klen > maxRecordField || vlen > maxRecordField {
+		return nil, errors.New("lsm: sstable record header corrupt")
+	}
+	total := 17 + klen + vlen + 4
+	if ie.offset+total > s.dataEnd {
+		return nil, errors.New("lsm: sstable record overruns data section")
+	}
+	rec := make([]byte, total)
+	if _, err := s.f.ReadAt(rec, ie.offset); err != nil {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if binary.BigEndian.Uint32(rec[total-4:]) != crc32.ChecksumIEEE(rec[:total-4]) {
+		return nil, errors.New("lsm: sstable record checksum mismatch")
+	}
+	if string(rec[17:17+klen]) != key || kind != ie.kind || expiresAt != ie.expiresAt {
+		return nil, errors.New("lsm: sstable record does not match index entry (corrupt)")
+	}
+	raw := rec[17+klen : 17+klen+vlen]
+	if kind == recPutCompressed {
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("lsm: decompress sstable value: %w", err)
+		}
+		out, err := io.ReadAll(gr)
+		if err != nil {
+			return nil, fmt.Errorf("lsm: decompress sstable value: %w", err)
+		}
+		return out, nil
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	return out, nil
+}
+
 func (s *sstable) readValueAt(offset int64) ([]byte, error) {
 	firstp := getScratch()
 	defer putScratch(firstp)
@@ -453,7 +651,7 @@ func (s *sstable) get(key string) (value []byte, kind recKind, expiresAt int64, 
 	if ie.kind == recDelete {
 		return nil, recDelete, ie.expiresAt, true, false, nil
 	}
-	v, err := s.readValueAt(ie.offset)
+	v, err := s.readValueFor(key, ie)
 	if err != nil {
 		return nil, 0, 0, false, false, err
 	}
@@ -556,7 +754,9 @@ func mergeSSTables(inputs []*sstable, outPath string, dropTombstones bool) (*sst
 		}
 		// Re-derive the key from the surviving winner: any cursor advanced
 		// above may have overwritten the buffer min aliased.
-		key := unsafe.String(unsafe.SliceData(rec.Key), len(rec.Key))
+		// Copy the key: an unsafe alias would pin the record's whole
+		// key+value backing array in the merged index.
+		key := string(rec.Key)
 		if err := sw.add(key, rec.Value, rec.Kind, rec.ExpiresAt); err != nil {
 			sw.abort()
 			return nil, 0, err

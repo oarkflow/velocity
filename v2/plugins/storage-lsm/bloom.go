@@ -69,6 +69,9 @@ func hashPair(key []byte) (uint32, uint32) {
 }
 
 func (b *bloomFilter) add(key []byte) {
+	if b.numBits == 0 {
+		return
+	}
 	h1, h2 := hashPair(key)
 	for i := uint8(0); i < b.numHashes; i++ {
 		bit := (h1 + uint32(i)*h2) % b.numBits
@@ -80,6 +83,9 @@ func (b *bloomFilter) add(key []byte) {
 // standard Bloom filter guarantee: no false negatives, possible false
 // positives).
 func (b *bloomFilter) mayContain(key []byte) bool {
+	if b.numBits == 0 || int(b.numBits) > len(b.bits)*8 {
+		return true // corrupt filter must never cause false negatives
+	}
 	h1, h2 := hashPair(key)
 	for i := uint8(0); i < b.numHashes; i++ {
 		bit := (h1 + uint32(i)*h2) % b.numBits
@@ -113,6 +119,12 @@ func decodeBloomFilter(data []byte) (*bloomFilter, error) {
 	}
 	numBits := binary.BigEndian.Uint32(data[0:4])
 	numHashes := data[4]
+	if numBits == 0 || numHashes == 0 || numHashes > 30 {
+		return nil, errors.New("lsm: bloom filter header corrupt")
+	}
+	if int64(len(data)-5) < int64((numBits+7)/8) {
+		return nil, errors.New("lsm: bloom filter bits truncated")
+	}
 	bits := make([]byte, len(data)-5)
 	copy(bits, data[5:])
 	return &bloomFilter{bits: bits, numBits: numBits, numHashes: numHashes}, nil

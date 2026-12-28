@@ -88,15 +88,20 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	}
 
 	r, err := NewRaft(Config{
-		ID:                 p.nodeID,
-		BindAddr:           p.bindAddr,
-		Peers:              p.peers,
-		Storage:            sb,
-		FSM:                p.fsm,
-		Logger:             p.logger,
-		ElectionTimeoutMin: p.electionTimeoutMin,
-		ElectionTimeoutMax: p.electionTimeoutMax,
-		HeartbeatInterval:  p.heartbeatInterval,
+		ID:                   p.nodeID,
+		BindAddr:             p.bindAddr,
+		ClusterToken:         cfg.String("cluster_token", ""),
+		AllowUnauthenticated: cfg.Bool("allow_unauthenticated", false),
+		TLSCertFile:          cfg.String("tls_cert_file", ""),
+		TLSKeyFile:           cfg.String("tls_key_file", ""),
+		TLSCAFile:            cfg.String("tls_ca_file", ""),
+		Peers:                p.peers,
+		Storage:              sb,
+		FSM:                  p.fsm,
+		Logger:               p.logger,
+		ElectionTimeoutMin:   p.electionTimeoutMin,
+		ElectionTimeoutMax:   p.electionTimeoutMax,
+		HeartbeatInterval:    p.heartbeatInterval,
 	})
 	if err != nil {
 		return fmt.Errorf("raft: starting node: %w", err)

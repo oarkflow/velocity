@@ -6,11 +6,17 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
@@ -55,23 +61,69 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.log = k.Logger()
 	cfg := k.Config().Scoped(p.Name())
 
-	storageSvc := k.Registry().MustLookup("storage")
+	storageSvc, ok := k.Registry().Lookup("storage")
+	if !ok {
+		return fmt.Errorf("backup: no \"storage\" service registered")
+	}
 	storage, ok := storageSvc.(api.StorageBackend)
 	if !ok {
 		return fmt.Errorf("backup: service %q does not implement api.StorageBackend", "storage")
 	}
 	p.storage = storage
 
-	keyHex := cfg.String("hmac_key", "")
-	if keyHex == "" {
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return fmt.Errorf("backup: generating ephemeral hmac key: %w", err)
+	// Persistent key required: configured secret, key file, explicitly
+	// persisted-in-storage key, or explicitly-allowed ephemeral. Never a
+	// silent ephemeral key (backups unrestorable after restart).
+	keyStr := cfg.String("hmac_key", "")
+	if keyStr == "" {
+		keyStr = cfg.String("backup_key", "")
+	}
+	keyFile := cfg.String("hmac_key_file", "")
+	if keyFile == "" {
+		keyFile = cfg.String("key_file", "")
+	}
+	switch {
+	case keyFile != "":
+		// Load-or-create, same stable-key pattern as crypto/auth-jwt:
+		// first boot generates a 0600 key file, later boots reuse it,
+		// so backups stay restorable across restarts and the shipped
+		// example manifest boots without manual key provisioning.
+		key, err := loadOrCreateKeyFile(keyFile)
+		if err != nil {
+			return fmt.Errorf("backup: key file: %w", err)
 		}
 		p.hmacKey = key
-		p.log.Warn("backup: no \"hmac_key\" configured — generated a random ephemeral key for this process only; backups made with it cannot be verified/restored after restart unless you persist it. Set config.hmac_key for a real deployment.")
-	} else {
-		p.hmacKey = []byte(keyHex)
+	case keyStr != "":
+		// hex-encoded keys (64 hex chars = 32 bytes) are decoded; other
+		// strings are used raw. Minimum length enforced either way.
+		if decoded, err := hex.DecodeString(keyStr); err == nil && len(decoded) >= 16 && len(keyStr)%2 == 0 {
+			p.hmacKey = decoded
+		} else {
+			p.hmacKey = []byte(keyStr)
+		}
+	case cfg.Bool("allow_persisted_key", false):
+		key, err := p.loadOrCreatePersistedKey(ctx)
+		if err != nil {
+			return err
+		}
+		p.hmacKey = key
+		if p.log != nil {
+			p.log.Warn("backup: using key persisted in the storage backend itself (allow_persisted_key) — anyone with DB access can decrypt backups; configure hmac_key/key_file for real deployments")
+		}
+	case cfg.Bool("allow_ephemeral_key", false) || cfg.Bool("ephemeral_key", false):
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return err
+		}
+		p.hmacKey = key
+		if p.log != nil {
+			p.log.Warn("backup: ephemeral key explicitly allowed — backups cannot be restored after restart")
+		}
+	default:
+		return fmt.Errorf("backup: no persistent key configured: set hmac_key (min 16 bytes), hmac_key_file, or allow_persisted_key=true")
+	}
+	if len(p.hmacKey) < 16 {
+		return fmt.Errorf("backup: key too short (%d bytes, minimum 16)", len(p.hmacKey))
 	}
 
 	if err := k.Registry().Provide("backup", p); err != nil {
@@ -99,106 +151,221 @@ func (p *Plugin) setHealth(status, detail string) {
 var _ api.Plugin = (*Plugin)(nil)
 var _ api.BackupService = (*Plugin)(nil)
 
-// Backup writes every key in the storage backend to w, signed with this
-// plugin's HMAC key. Equivalent to Export with an empty prefix.
+const persistedKeyKey = "backup/persisted-key"
+
+func (p *Plugin) loadOrCreatePersistedKey(ctx context.Context) ([]byte, error) {
+	if v, ok, err := p.storage.Get(ctx, []byte(persistedKeyKey)); err != nil {
+		return nil, err
+	} else if ok && len(v) >= 16 {
+		return v, nil
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if err := p.storage.Put(ctx, api.Entry{Key: []byte(persistedKeyKey), Value: key}); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func scopeFor(ctx context.Context, prefix []byte) []byte {
+	if tenant, ok := api.TenantFromContext(ctx); ok && tenant != "" {
+		return append([]byte("tenant/"+tenant+"/"), prefix...)
+	}
+	return prefix
+}
+
+// Backup writes every key in scope (tenant-qualified when ctx has one).
 func (p *Plugin) Backup(ctx context.Context, w io.Writer) error {
 	return p.export(ctx, w, nil)
 }
 
-// Export writes every key with the given prefix to w, signed with this
-// plugin's HMAC key.
 func (p *Plugin) Export(ctx context.Context, w io.Writer, prefix string) error {
 	return p.export(ctx, w, []byte(prefix))
 }
 
 func (p *Plugin) export(ctx context.Context, w io.Writer, prefix []byte) error {
-	it, err := p.storage.Scan(ctx, prefix)
+	scope := scopeFor(ctx, prefix)
+	it, err := p.storage.Scan(ctx, scope)
 	if err != nil {
 		return fmt.Errorf("backup: scan: %w", err)
 	}
 	defer it.Close()
-
 	var recs []record
 	for it.Next() {
-		// Copy: iterators are free to reuse their internal buffers across
-		// Next() calls, and we hold onto these bytes past the loop.
 		k := append([]byte(nil), it.Key()...)
+		if string(k) == persistedKeyKey {
+			continue // never export the persisted key itself
+		}
 		v := append([]byte(nil), it.Value()...)
-		recs = append(recs, record{key: k, value: v})
+		rec := record{key: k, value: v}
+		if ei, ok := it.(api.ExpiryIterator); ok {
+			rec.expiresAt = ei.ExpiresAt()
+		}
+		recs = append(recs, rec)
 	}
 	if err := it.Err(); err != nil {
 		return fmt.Errorf("backup: iterate: %w", err)
 	}
-
-	if err := encode(w, p.hmacKey, recs); err != nil {
+	if err := encode(w, p.hmacKey, scope, recs); err != nil {
 		return fmt.Errorf("backup: encode: %w", err)
 	}
 	return nil
 }
 
-// Restore verifies r's signature, and only on success replaces the
-// storage backend's contents with what it decodes. Equivalent to Import
-// after first clearing every existing key — full restores are a
-// deliberately destructive operation, matching v1's disaster-recovery
-// semantics: Restore reconstructs the backend to exactly the backed-up
-// state.
+// Restore atomically replaces the scoped keyspace: decode+verify fully,
+// enforce scope/tenant, then ONE Batch (deletes of existing scoped keys
+// + puts). A failure anywhere before the Batch leaves the DB untouched;
+// the Batch itself is crash-atomic on owned backends. No clear-then-apply.
 func (p *Plugin) Restore(ctx context.Context, r io.Reader) error {
-	recs, err := decode(r, p.hmacKey)
-	if err != nil {
-		return err // ErrTampered / ErrTruncated / bad-magic, unwrapped so callers can errors.Is against them
-	}
-
-	// Clear existing keys first (full restore), then apply — still only
-	// after decode() has already verified the incoming stream above, so a
-	// tampered Restore never reaches this point at all.
-	if err := p.clearAll(ctx); err != nil {
-		return fmt.Errorf("backup: clearing existing keys before restore: %w", err)
-	}
-	return p.apply(ctx, recs)
-}
-
-// Import applies recs on top of whatever already exists (no clearing) —
-// the partial/incremental counterpart to Export, for restoring a subset
-// of keys without disturbing the rest of the keyspace.
-func (p *Plugin) Import(ctx context.Context, r io.Reader) error {
-	recs, err := decode(r, p.hmacKey)
+	scope, recs, err := decode(r, p.hmacKey)
 	if err != nil {
 		return err
 	}
-	return p.apply(ctx, recs)
-}
-
-func (p *Plugin) apply(ctx context.Context, recs []record) error {
-	if len(recs) == 0 {
-		return nil
+	if err := p.checkScope(ctx, scope, recs); err != nil {
+		return err
 	}
-	ops := make([]api.BatchOp, 0, len(recs))
-	for _, rec := range recs {
-		ops = append(ops, api.BatchOp{Entry: api.Entry{Key: rec.key, Value: rec.value}})
-	}
-	if err := p.storage.Batch(ctx, ops); err != nil {
-		return fmt.Errorf("backup: applying restored records: %w", err)
-	}
-	return nil
-}
-
-func (p *Plugin) clearAll(ctx context.Context) error {
-	it, err := p.storage.Scan(ctx, nil)
+	// Existing scoped keys to delete in the same batch.
+	it, err := p.storage.Scan(ctx, scope)
 	if err != nil {
 		return err
 	}
-	defer it.Close()
-
 	var ops []api.BatchOp
+	keep := map[string]bool{}
+	for _, rec := range recs {
+		keep[string(rec.key)] = true
+	}
 	for it.Next() {
 		k := append([]byte(nil), it.Key()...)
-		ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: k}})
+		if string(k) == persistedKeyKey {
+			continue
+		}
+		if !keep[string(k)] {
+			ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: k}})
+		}
 	}
 	if err := it.Err(); err != nil {
+		it.Close()
 		return err
 	}
+	it.Close()
+	ops = append(ops, putOps(recs)...)
 	if len(ops) == 0 {
 		return nil
 	}
 	return p.storage.Batch(ctx, ops)
+}
+
+// Import applies records on top, enforcing the authenticated scope and
+// the caller's tenant: a partial export cannot overwrite keys outside
+// its prefix, and a tenant cannot import another tenant's records.
+func (p *Plugin) Import(ctx context.Context, r io.Reader) error {
+	scope, recs, err := decode(r, p.hmacKey)
+	if err != nil {
+		return err
+	}
+	if err := p.checkScope(ctx, scope, recs); err != nil {
+		return err
+	}
+	ops := putOps(recs)
+	if len(ops) == 0 {
+		return nil
+	}
+	return p.storage.Batch(ctx, ops)
+}
+
+func (p *Plugin) checkScope(ctx context.Context, scope []byte, recs []record) error {
+	if tenant, ok := api.TenantFromContext(ctx); ok && tenant != "" {
+		want := []byte("tenant/" + tenant + "/")
+		if !bytes.HasPrefix(scope, want) {
+			return fmt.Errorf("backup: stream scope %q is outside tenant %q", scope, tenant)
+		}
+	}
+	for _, rec := range recs {
+		if !bytes.HasPrefix(rec.key, scope) {
+			return fmt.Errorf("backup: record key %q outside stream scope %q", rec.key, scope)
+		}
+		if string(rec.key) == persistedKeyKey {
+			return fmt.Errorf("backup: stream contains reserved key")
+		}
+	}
+	return nil
+}
+
+func putOps(recs []record) []api.BatchOp {
+	now := time.Now()
+	ops := make([]api.BatchOp, 0, len(recs))
+	for _, rec := range recs {
+		entry := api.Entry{Key: rec.key, Value: rec.value}
+		if rec.expiresAt > 0 {
+			remaining := time.Unix(0, rec.expiresAt).Sub(now)
+			if remaining <= 0 {
+				// Already expired: delete rather than resurrect immortal.
+				ops = append(ops, api.BatchOp{Delete: true, Entry: api.Entry{Key: rec.key}})
+				continue
+			}
+			entry.TTL = remaining
+		}
+		ops = append(ops, api.BatchOp{Entry: entry})
+	}
+	return ops
+}
+
+// loadOrCreateKeyFile reads a hex (or raw >=16B) key from path, or
+// generates a fresh 32-byte key and persists it 0600 (parent dir
+// 0700, file+dir fsynced) when the file does not exist yet.
+func loadOrCreateKeyFile(path string) ([]byte, error) {
+	parse := func(s string) ([]byte, error) {
+		if decoded, err := hex.DecodeString(s); err == nil && len(decoded) >= 16 && len(s)%2 == 0 {
+			return decoded, nil
+		}
+		if len(s) >= 16 {
+			return []byte(s), nil
+		}
+		return nil, fmt.Errorf("key file %s: key too short (minimum 16 bytes)", path)
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		return parse(strings.TrimSpace(string(b)))
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			b, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return nil, rerr
+			}
+			return parse(strings.TrimSpace(string(b)))
+		}
+		return nil, err
+	}
+	if _, err := f.WriteString(hex.EncodeToString(key) + "\n"); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if d, err := os.Open(dir); err == nil {
+			_ = d.Sync()
+			d.Close()
+		}
+	}
+	return key, nil
 }

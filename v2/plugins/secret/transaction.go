@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -29,18 +30,24 @@ func (p *Plugin) SetStaged(ctx context.Context, tx api.CrossTx, name string, val
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if _, ok := api.TenantFromContext(ctx); ok {
+		return 0, fmt.Errorf("%s: SetStaged does not support tenant-scoped secrets (refusing to write tenant secret to global backend)", pluginName)
+	}
 	latest, err := p.latestVersion(ctx, name)
 	if err != nil {
-		latest = 0 // not found yet — this Set creates version 1
+		if !errors.Is(err, errNotFound) {
+			return 0, err
+		}
+		latest = 0
 	}
 	version = latest + 1
 
-	sealed, err := p.crypto.Encrypt(ctx, value, aad(name, version))
+	sealed, err := p.crypto.Encrypt(ctx, value, aadFor(ctx, name, version))
 	if err != nil {
 		return 0, fmt.Errorf("%s: sealing %q v%d: %w", pluginName, name, version, err)
 	}
-	sum := sha256.Sum256(value)
-	rec := record{Version: version, Sealed: sealed, Checksum: hex.EncodeToString(sum[:]), CreatedAt: time.Now().UTC()}
+	sum := sha256.Sum256(sealed)
+	rec := record{Version: version, Sealed: sealed, SealedChecksum: hex.EncodeToString(sum[:]), CreatedAt: time.Now().UTC()}
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return 0, err

@@ -23,13 +23,23 @@ import (
 // argument slice itself is reused across ReadCommand calls. A command
 // parse therefore allocates exactly one string per bulk argument — the
 // unavoidable copies callers retain — and nothing else.
+const (
+	defaultMaxArgs = 1024
+	defaultMaxBulk = 16 << 20
+	maxHeaderLine  = 64 << 10
+)
+
 type Reader struct {
 	br      *bufio.Reader
-	scratch []byte   // reusable bulk-payload read buffer
-	args    []string // reusable argument slice; see ReadCommand's contract
+	scratch []byte
+	args    []string
+	maxArgs int
+	maxBulk int
 }
 
-func NewReader(r io.Reader) *Reader { return &Reader{br: bufio.NewReader(r)} }
+func NewReader(r io.Reader) *Reader {
+	return &Reader{br: bufio.NewReader(r), maxArgs: defaultMaxArgs, maxBulk: defaultMaxBulk}
+}
 
 // Buffered reports how many bytes of client input are already buffered
 // and readable without a syscall. The connection loop uses it to decide
@@ -93,6 +103,9 @@ func frameLen(buf []byte) int {
 	if n <= 0 {
 		return len(buf) - len(rest)
 	}
+	if n > defaultMaxArgs {
+		return 1
+	}
 	total := len(buf) - len(rest)
 	for i := 0; i < n; i++ {
 		hdr, rest2, ok := splitLine(rest)
@@ -110,7 +123,10 @@ func frameLen(buf []byte) int {
 		total += len(rest) - len(rest2)
 		rest = rest2
 		if bl < 0 {
-			continue // null bulk argument carries no payload bytes
+			continue
+		}
+		if bl > defaultMaxBulk {
+			return total + 1
 		}
 		if len(rest) < bl+2 {
 			return 0
@@ -164,6 +180,13 @@ func (r *Reader) ReadCommand() ([]string, error) {
 		if n <= 0 {
 			return nil, nil
 		}
+		maxA := r.maxArgs
+		if maxA <= 0 {
+			maxA = defaultMaxArgs
+		}
+		if n > maxA {
+			return nil, fmt.Errorf("resp: too many arguments %d (max %d)", n, maxA)
+		}
 		args := r.args[:0]
 		if cap(args) < n {
 			args = make([]string, 0, n)
@@ -205,6 +228,9 @@ func (r *Reader) readLineAlloc() ([]byte, error) {
 	var buf []byte
 	for {
 		chunk, err := r.br.ReadSlice('\n')
+		if len(buf)+len(chunk) > maxHeaderLine {
+			return nil, fmt.Errorf("resp: header line too long")
+		}
 		buf = append(buf, chunk...)
 		if err == bufio.ErrBufferFull {
 			continue
@@ -236,8 +262,18 @@ func (r *Reader) readBulk() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resp: malformed bulk string header %q: %w", line, err)
 	}
-	if n < 0 {
-		return "", nil // null bulk string used as an argument — unusual but not an error
+	if n == -1 {
+		return "", nil
+	}
+	if n < -1 {
+		return "", fmt.Errorf("resp: invalid bulk length %d", n)
+	}
+	maxB := r.maxBulk
+	if maxB <= 0 {
+		maxB = defaultMaxBulk
+	}
+	if n > maxB {
+		return "", fmt.Errorf("resp: bulk string too large %d (max %d)", n, maxB)
 	}
 	if cap(r.scratch) < n+2 {
 		r.scratch = make([]byte, n+2)
@@ -277,6 +313,7 @@ func (w *Writer) appendDecimal(n int64) []byte {
 }
 
 func (w *Writer) WriteSimpleString(s string) error {
+	s = strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
 	if err := w.bw.WriteByte('+'); err != nil {
 		return err
 	}
@@ -288,6 +325,7 @@ func (w *Writer) WriteSimpleString(s string) error {
 }
 
 func (w *Writer) WriteError(msg string) error {
+	msg = strings.NewReplacer("\r", " ", "\n", " ").Replace(msg)
 	if err := w.bw.WriteByte('-'); err != nil {
 		return err
 	}

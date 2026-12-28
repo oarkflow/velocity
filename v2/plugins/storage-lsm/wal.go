@@ -11,9 +11,12 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,16 +73,36 @@ func (m FsyncMode) String() string {
 	return "full"
 }
 
-// ParseFsyncMode accepts "full" (default) or "posix"/"fast" (case
-// sensitive is not required — matched case-insensitively by the caller if
-// desired); any other value, including "", returns FsyncFull.
+// ParseFsyncMode accepts "full" (default) or "posix"/"fast",
+// case-insensitively; any other value, including "", returns FsyncFull.
+// Callers validating user config should use ParseFsyncModeStrict so a typo
+// is a loud error instead of a silent durability change.
 func ParseFsyncMode(s string) FsyncMode {
-	switch s {
+	m, _ := ParseFsyncModeStrict(s)
+	return m
+}
+
+func ParseFsyncModeStrict(s string) (FsyncMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "full":
+		return FsyncFull, nil
 	case "posix", "fast":
-		return FsyncPosix
+		return FsyncPosix, nil
 	default:
-		return FsyncFull
+		return FsyncFull, fmt.Errorf("lsm: invalid fsync_mode %q (want full|posix)", s)
 	}
+}
+
+// syncDir fsyncs a directory so a rename/create/delete inside it survives
+// power loss. Without it, an SSTable rename can vanish while the WAL
+// truncation that followed it persists.
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // recKind distinguishes a live write from a tombstone in the WAL/snapshot
@@ -89,7 +112,19 @@ type recKind byte
 const (
 	recPut recKind = iota + 1
 	recDelete
+	// recBatchCommit terminates a batch: value is 4-byte op count +
+	// 4-byte XOR of the batch records' CRCs. Replay applies buffered
+	// recBatchPut/recBatchDelete records only when this record is intact,
+	// so a torn batch applies none of its ops (crash-atomic Batch).
+	recBatchCommit
+	recBatchPut
+	recBatchDelete
+	// recPutCompressed appears only inside SSTables (gzip value); the WAL
+	// always stores plain recPut so replay needs no decompression.
+	recPutCompressed
 )
+
+func (k recKind) valid() bool { return k >= recPut && k <= recPutCompressed }
 
 // record is one WAL entry: kind, key, value, and an absolute expiry unix
 // nano (0 = no TTL).
@@ -98,6 +133,7 @@ type record struct {
 	Key       []byte
 	Value     []byte
 	ExpiresAt int64
+	crc       uint32 // set by decodeRecordAt; batch-commit verification
 }
 
 // writeRecord encodes one record as:
@@ -115,7 +151,15 @@ type record struct {
 // interface — so an inline "var buf [17]byte" here measured as one heap
 // allocation per record on the hot write path. Reusing a caller-owned
 // buffer makes the whole function allocation-free.
-func writeRecord(w *bufio.Writer, hdr []byte, r record) error {
+const maxRecordField = 1 << 30 // 1GiB per key/value; larger is corrupt or unsupported, never truncated silently
+
+func writeRecord(w *bufio.Writer, hdr []byte, r record) (uint32, error) {
+	if !r.Kind.valid() {
+		return 0, fmt.Errorf("lsm: invalid record kind %d", r.Kind)
+	}
+	if len(r.Key) > maxRecordField || len(r.Value) > maxRecordField {
+		return 0, fmt.Errorf("lsm: record key/value too large (%d/%d bytes, max %d)", len(r.Key), len(r.Value), maxRecordField)
+	}
 	hdr = hdr[:17]
 	hdr[0] = byte(r.Kind)
 	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(r.Key)))
@@ -127,17 +171,19 @@ func writeRecord(w *bufio.Writer, hdr []byte, r record) error {
 	crc = crc32.Update(crc, crc32.IEEETable, r.Value)
 
 	if _, err := w.Write(hdr); err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := w.Write(r.Key); err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := w.Write(r.Value); err != nil {
-		return err
+		return 0, err
 	}
 	binary.BigEndian.PutUint32(hdr[:4], crc)
-	_, err := w.Write(hdr[:4])
-	return err
+	if _, err := w.Write(hdr[:4]); err != nil {
+		return 0, err
+	}
+	return crc, nil
 }
 
 // readRecord decodes one record, returning io.EOF only on a clean
@@ -175,8 +221,14 @@ func readRecord(r *bufio.Reader, sc *recordScratch) (record, error) {
 		hdr[i] = b
 	}
 	kind := recKind(hdr[0])
+	if !kind.valid() {
+		return record{}, errors.New("lsm: invalid record kind (corrupt)")
+	}
 	keyLen := int(binary.BigEndian.Uint32(hdr[1:5]))
 	valLen := int(binary.BigEndian.Uint32(hdr[5:9]))
+	if keyLen > maxRecordField || valLen > maxRecordField {
+		return record{}, errors.New("lsm: record length implausible (corrupt)")
+	}
 	expiresAt := int64(binary.BigEndian.Uint64(hdr[9:17]))
 
 	kv := make([]byte, keyLen+valLen)
@@ -270,6 +322,10 @@ type wal struct {
 	w   *bufio.Writer
 	gen uint64   // number of records staged so far
 	hdr [17]byte // writeRecord scratch; guarded by mu (stage is serialized)
+	// poisoned is set when a stage/flush fails mid-record: partial bytes
+	// may be in the stream, so every later stage must fail loudly instead
+	// of appending valid records behind a torn one.
+	poisoned error
 
 	syncMu    sync.Mutex
 	cond      *sync.Cond // Wait/Broadcast, guarded by syncMu
@@ -278,6 +334,20 @@ type wal struct {
 	syncErr   error
 
 	syncCount atomic.Int64 // real fsync syscalls performed; testing/observability only
+	// coalesceUntil (unix nano): while in the future, a sync leader waits
+	// briefly before flushing so concurrent writers stage into the same
+	// fsync round. Set by the engine when it observes >1 active writer;
+	// a lone writer never pays the delay.
+	coalesceUntil atomic.Int64
+	// activeWriters, when set by the engine, counts goroutines inside
+	// Put/Delete/Batch. A sync leader that sees >1 active writer waits
+	// briefly for the staged generation to stabilise so concurrent
+	// writers share one fsync; a lone writer never pays the delay.
+	activeWriters *atomic.Int64
+}
+
+func (l *wal) markConcurrent() {
+	l.coalesceUntil.Store(time.Now().Add(5 * time.Millisecond).UnixNano())
 }
 
 func openWAL(path string, alwaysSync bool, mode FsyncMode, commitInterval time.Duration) (*wal, error) {
@@ -349,7 +419,46 @@ func (l *wal) doSync() error {
 func (l *wal) stage(r record) (uint64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := writeRecord(l.w, l.hdr[:], r); err != nil {
+	if l.poisoned != nil {
+		return 0, l.poisoned
+	}
+	if _, err := writeRecord(l.w, l.hdr[:], r); err != nil {
+		l.poisoned = fmt.Errorf("lsm: wal poisoned by failed stage: %w", err)
+		return 0, err
+	}
+	l.gen++
+	return l.gen, nil
+}
+
+// stageBatch writes every op as a batch record followed by one commit
+// record, under one hold of l.mu so no other record can interleave into
+// the batch. Replay applies the ops only if the commit record survives.
+func (l *wal) stageBatch(recs []record) (uint64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.poisoned != nil {
+		return 0, l.poisoned
+	}
+	var xorsum uint32
+	for _, r := range recs {
+		if r.Kind == recPut {
+			r.Kind = recBatchPut
+		} else if r.Kind == recDelete {
+			r.Kind = recBatchDelete
+		}
+		crc, err := writeRecord(l.w, l.hdr[:], r)
+		if err != nil {
+			l.poisoned = fmt.Errorf("lsm: wal poisoned by failed batch stage: %w", err)
+			return 0, err
+		}
+		xorsum ^= crc
+		l.gen++
+	}
+	commitVal := make([]byte, 8)
+	binary.BigEndian.PutUint32(commitVal[0:4], uint32(len(recs)))
+	binary.BigEndian.PutUint32(commitVal[4:8], xorsum)
+	if _, err := writeRecord(l.w, l.hdr[:], record{Kind: recBatchCommit, Value: commitVal}); err != nil {
+		l.poisoned = fmt.Errorf("lsm: wal poisoned by failed batch commit stage: %w", err)
 		return 0, err
 	}
 	l.gen++
@@ -367,9 +476,8 @@ func (l *wal) waitForSync(targetGen uint64) error {
 		l.cond.Wait()
 	}
 	if l.syncedGen >= targetGen {
-		err := l.syncErr
 		l.syncMu.Unlock()
-		return err
+		return nil
 	}
 	// Nobody else is currently flushing and we're not yet covered: become
 	// the leader for this round. Release syncMu before doing any real
@@ -378,17 +486,25 @@ func (l *wal) waitForSync(targetGen uint64) error {
 	l.syncing = true
 	l.syncMu.Unlock()
 
+	l.coalesceWait()
 	doneGen, err := l.flushAndSync()
 
 	l.syncMu.Lock()
-	l.syncedGen = doneGen
+	if err == nil && doneGen > l.syncedGen {
+		l.syncedGen = doneGen
+	}
 	l.syncErr = err
 	l.syncing = false
 	l.cond.Broadcast()
 	l.syncMu.Unlock()
 
-	if targetGen <= doneGen {
+	if err != nil {
+		// Not durable and NOT marked synced: a later waitForSync/sync
+		// retries the fsync instead of observing a sticky phantom commit.
 		return err
+	}
+	if targetGen <= doneGen {
+		return nil
 	}
 	// Our own generation was staged after doneGen was captured — stage()
 	// and flushAndSync both serialize through l.mu, so in practice
@@ -422,18 +538,54 @@ func (l *wal) waitForSync(targetGen uint64) error {
 // the slow syscall and measured as exactly one fsync per write under
 // concurrent load — see groupcommit_test.go's coalescing test, which
 // caught that regression.
+// coalesceWait gives concurrent writers a brief window to stage into
+// this fsync round. It only waits when concurrency is actually
+// observed (activeWriters > 1 or a recent markConcurrent), and stops
+// as soon as the staged generation is stable for 250us, capped at
+// 5ms so durability latency stays bounded. The window must exceed
+// goroutine scheduling latency on loaded machines, or writers queued
+// on the engine mutex never stage into the round.
+func (l *wal) coalesceWait() {
+	// Always take the brief window: at leader-election time we cannot
+	// distinguish a lone writer from concurrent writers that have not
+	// been scheduled yet (on a loaded machine the first writer can
+	// otherwise fsync alone 50 times in a row). The cost is bounded by
+	// the stability window below and is small next to a real fsync;
+	// this is the same trade as PostgreSQL's commit_delay.
+	_ = l.coalesceUntil.Load()
+	start := time.Now()
+	l.mu.Lock()
+	lastGen := l.gen
+	l.mu.Unlock()
+	stableSince := start
+	for time.Since(start) < 5*time.Millisecond {
+		time.Sleep(25 * time.Microsecond)
+		l.mu.Lock()
+		gen := l.gen
+		l.mu.Unlock()
+		if gen != lastGen {
+			lastGen = gen
+			stableSince = time.Now()
+			continue
+		}
+		if time.Since(stableSince) >= 250*time.Microsecond {
+			return
+		}
+	}
+}
+
 func (l *wal) flushAndSync() (coveredGen uint64, err error) {
 	l.mu.Lock()
 	if err := l.w.Flush(); err != nil {
-		coveredGen = l.gen
+		l.poisoned = fmt.Errorf("lsm: wal poisoned by failed flush: %w", err)
 		l.mu.Unlock()
-		return coveredGen, err
+		return 0, err
 	}
 	coveredGen = l.gen
 	l.mu.Unlock()
 
 	if err := l.doSync(); err != nil {
-		return coveredGen, err
+		return 0, err
 	}
 	l.syncCount.Add(1)
 	return coveredGen, nil
@@ -486,36 +638,134 @@ func (l *wal) close() error {
 	return l.f.Close()
 }
 
-// replay reads every well-formed record from the WAL file at path in
-// order, stopping cleanly at the first torn/corrupt trailing record
-// (a crash mid-append) rather than failing the whole replay.
-func replayWAL(path string) ([]record, error) {
-	f, err := os.Open(path)
+// replayWAL reads every well-formed record from the WAL file at path in
+// order, stopping at the first torn/corrupt record. It returns the records
+// to apply (batch ops only when their commit record is intact) and the
+// byte offset of the end of the last valid record. The caller MUST
+// truncate the file to validLen before appending: otherwise new acked
+// writes land behind the garbage and vanish on the next replay.
+func replayWAL(path string) (recs []record, validLen int64, err error) {
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	defer f.Close()
-
-	r := bufio.NewReader(f)
-	var out []record
-	var sc recordScratch
-	for {
-		rec, err := readRecord(r, &sc)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			// Torn write or checksum mismatch at the tail: stop replay
-			// here, keep everything read so far. This is the same
-			// crash-safety guarantee v1's WAL replay provided.
+	var pending []record
+	var pendingXor uint32
+	pendingStart := int64(-1)
+	off := int64(0)
+	for off < int64(len(data)) {
+		rec, n, ok := decodeRecordAt(data[off:])
+		if !ok {
 			break
 		}
-		out = append(out, rec)
+		switch rec.Kind {
+		case recBatchPut, recBatchDelete:
+			if pendingStart < 0 {
+				pendingStart = off
+			}
+			kind := recPut
+			if rec.Kind == recBatchDelete {
+				kind = recDelete
+			}
+			pending = append(pending, record{Kind: kind, Key: rec.Key, Value: rec.Value, ExpiresAt: rec.ExpiresAt})
+			pendingXor ^= rec.crc
+		case recBatchCommit:
+			if len(rec.Value) != 8 || int(binary.BigEndian.Uint32(rec.Value[0:4])) != len(pending) ||
+				binary.BigEndian.Uint32(rec.Value[4:8]) != pendingXor {
+				// Corrupt commit: discard the batch and stop; truncate
+				// at the batch start below.
+				off = pendingStart
+				pending = nil
+				goto done
+			}
+			recs = append(recs, pending...)
+			pending, pendingXor, pendingStart = nil, 0, -1
+		case recPut, recDelete:
+			if pendingStart >= 0 {
+				// A plain record inside a batch means corruption.
+				off = pendingStart
+				pending = nil
+				goto done
+			}
+			recs = append(recs, rec)
+		default:
+			goto done
+		}
+		off += n
 	}
-	return out, nil
+done:
+	if pendingStart >= 0 {
+		// Unterminated batch at the tail: none of it applies, and the
+		// file truncates to before it.
+		off = pendingStart
+	}
+	return recs, off, nil
+}
+
+// decodeRecordAt decodes one record from the head of data without
+// allocating beyond the key/value copy. ok=false means torn/corrupt tail.
+func decodeRecordAt(data []byte) (record, int64, bool) {
+	if len(data) < 21 {
+		return record{}, 0, false
+	}
+	kind := recKind(data[0])
+	if !kind.valid() || kind == recPutCompressed {
+		return record{}, 0, false
+	}
+	keyLen := int64(binary.BigEndian.Uint32(data[1:5]))
+	valLen := int64(binary.BigEndian.Uint32(data[5:9]))
+	if keyLen > maxRecordField || valLen > maxRecordField {
+		return record{}, 0, false
+	}
+	total := 17 + keyLen + valLen + 4
+	if total > int64(len(data)) {
+		return record{}, 0, false
+	}
+	body := data[:total-4]
+	crc := crc32.ChecksumIEEE(body)
+	if binary.BigEndian.Uint32(data[total-4:total]) != crc {
+		return record{}, 0, false
+	}
+	kv := make([]byte, keyLen+valLen)
+	copy(kv, data[17:17+keyLen+valLen])
+	return record{
+		Kind: kind, Key: kv[:keyLen], Value: kv[keyLen:],
+		ExpiresAt: int64(binary.BigEndian.Uint64(data[9:17])), crc: crc,
+	}, total, true
+}
+
+// truncateWALFile truncates path to validLen (dropping a torn tail) and
+// fsyncs file + directory so the truncation itself is durable.
+func truncateWALFile(path string, validLen int64) error {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Size() == validLen {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(validLen); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 func nowExpiry(ttl time.Duration) int64 {

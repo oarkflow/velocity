@@ -150,9 +150,9 @@ func TestRateLimit_ExceedingRPSGets429WithRetryAfter(t *testing.T) {
 	}
 }
 
-func TestRateLimit_DisabledByDefault(t *testing.T) {
+func TestRateLimit_EnabledByDefault(t *testing.T) {
 	p, _, _ := newTestPlugin(t, false, false)
-	if p.rateLimiter != nil {
-		t.Fatalf("expected rate limiting disabled (nil limiter) when rate_limit_rps is unset")
+	if p.rateLimiter == nil {
+		t.Fatalf("expected sane default rate limiting when rate_limit_rps is unset")
 	}
 }

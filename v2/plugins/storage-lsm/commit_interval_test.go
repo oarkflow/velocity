@@ -51,9 +51,11 @@ func TestCommitInterval_PumpSyncsInBackground(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// Durability proof WITHOUT a clean Close (Close flushes the memtable
-	// and would mask the WAL-pump behavior): reopen the same directory
-	// while the first engine is still open and idle — WAL replay must see
-	// every staged write the pump has committed.
+	// and would mask the WAL-pump behavior): simulate a crash (flock
+	// released, no flush) and reopen — WAL replay must see every staged
+	// write the pump has committed.
+	syncsBefore := e.SyncCount()
+	simulateCrash(e)
 	e2, err := Open(dir, false)
 	if err != nil {
 		t.Fatal(err)
@@ -66,14 +68,11 @@ func TestCommitInterval_PumpSyncsInBackground(t *testing.T) {
 		}
 	}
 
-	syncs := e.SyncCount()
+	syncs := syncsBefore
 	if syncs >= n {
 		t.Fatalf("expected the pump to coalesce fsyncs (%d writes -> < %d fsyncs), got syncCount=%d", n, n, syncs)
 	}
 	t.Logf("%d staged writes covered by %d background fsyncs (~%d writes/fsync)", n, syncs, n/max64(syncs, 1))
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // TestCommitInterval_SyncBarrier proves Engine.Sync is a real durability
@@ -99,8 +98,9 @@ func TestCommitInterval_SyncBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopen while the first engine is still open: only the Sync barrier
-	// makes these durable (the pump interval is an hour away).
+	// Crash + reopen: only the Sync barrier makes these durable (the
+	// pump interval is an hour away).
+	simulateCrash(e)
 	e2, err := Open(dir, false)
 	if err != nil {
 		t.Fatal(err)
@@ -110,9 +110,6 @@ func TestCommitInterval_SyncBarrier(t *testing.T) {
 		if _, ok, err := e2.Get(ctx, []byte(fmt.Sprintf("k%d", i))); err != nil || !ok {
 			t.Fatalf("k%d not durable after Sync: ok=%v err=%v", i, ok, err)
 		}
-	}
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
 	}
 }
 

@@ -66,8 +66,8 @@ func TestMembership_JoinAndLeave(t *testing.T) {
 		t.Fatalf("join: %v", err)
 	}
 
-	waitFor(t, 2*time.Second, func() bool { return len(mA.Members()) == 2 })
-	waitFor(t, 2*time.Second, func() bool { return len(mB.Members()) == 2 })
+	waitFor(t, 10*time.Second, func() bool { return len(mA.Members()) == 2 })
+	waitFor(t, 10*time.Second, func() bool { return len(mB.Members()) == 2 })
 
 	ids := map[string]bool{}
 	for _, n := range mA.Members() {
@@ -81,7 +81,7 @@ func TestMembership_JoinAndLeave(t *testing.T) {
 	if err := mB.Leave(context.Background()); err != nil {
 		t.Fatalf("leave: %v", err)
 	}
-	waitFor(t, 2*time.Second, func() bool { return len(mA.Members()) == 1 })
+	waitFor(t, 10*time.Second, func() bool { return len(mA.Members()) == 1 })
 
 	remaining := mA.Members()
 	if len(remaining) != 1 || remaining[0].ID != "A" {

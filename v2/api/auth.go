@@ -87,3 +87,27 @@ type MFAProvider interface {
 type TokenIssuer interface {
 	IssueToken(ctx context.Context, subject string, roles []string, ttl time.Duration) (token string, err error)
 }
+
+type principalCtxKey struct{}
+
+// WithPrincipal attaches an authenticated principal (set by gateway after Authenticate).
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	return context.WithValue(ctx, principalCtxKey{}, p)
+}
+func PrincipalFromContext(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(principalCtxKey{}).(Principal)
+	return p, ok
+}
+
+// APIKeyService: hashed, scoped, expiring API keys (E identity).
+type APIKeyService interface {
+	CreateAPIKey(ctx context.Context, subject string, scopes []string, ttl time.Duration) (id, secret string, err error)
+	AuthenticateAPIKey(ctx context.Context, presented string) (Principal, error)
+	RevokeAPIKey(ctx context.Context, id string) error
+}
+
+// TokenRevoker: JWT revocation/rotation basics.
+type TokenRevoker interface {
+	RevokeToken(ctx context.Context, jti string, until time.Time) error
+	RotateSecret(ctx context.Context, newSecret string) error
+}

@@ -2,11 +2,16 @@ package compliance
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/oarkflow/velocity/v2/api"
@@ -40,6 +45,49 @@ func computeHash(seq int, prevHash string, eventJSON []byte) string {
 	fmt.Fprintf(h, "%d|%s|", seq, prevHash)
 	h.Write(eventJSON)
 	return hex.EncodeToString(h.Sum(nil))
+}
+func (p *Plugin) computeHashKeyed(seq int, prevHash string, eventJSON []byte) string {
+	if len(p.auditKey) == 0 {
+		return computeHash(seq, prevHash, eventJSON)
+	}
+	mac := hmac.New(sha256.New, p.auditKey)
+	fmt.Fprintf(mac, "%d|%s|", seq, prevHash)
+	mac.Write(eventJSON)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+func loadOrCreateAuditKey(path string) ([]byte, error) {
+	if b, err := os.ReadFile(path); err == nil {
+		v := strings.TrimSpace(string(b))
+		if decoded, err := hex.DecodeString(v); err == nil && len(decoded) >= 16 {
+			return decoded, nil
+		}
+		return []byte(v), nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return loadOrCreateAuditKey(path)
+		}
+		return nil, err
+	}
+	if _, err := f.WriteString(hex.EncodeToString(raw) + "\n"); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return raw, f.Close()
 }
 
 func (p *Plugin) loadHead(ctx context.Context) error {
@@ -83,23 +131,22 @@ func (p *Plugin) Record(ctx context.Context, ev api.AuditEvent) error {
 	if err != nil {
 		return fmt.Errorf("compliance: marshal audit event: %w", err)
 	}
-	hash := computeHash(seq, prevHash, evData)
+	hash := p.computeHashKeyed(seq, prevHash, evData)
 
 	rec := chainRecord{Seq: seq, PrevHash: prevHash, Hash: hash, Event: ev}
 	recData, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("compliance: marshal audit record: %w", err)
 	}
-	if err := p.storage.Put(ctx, api.Entry{Key: []byte(auditKey(seq)), Value: recData}); err != nil {
-		return fmt.Errorf("compliance: persisting audit record %d: %w", seq, err)
-	}
-
 	headData, err := json.Marshal(chainHead{Seq: seq, Hash: hash})
 	if err != nil {
 		return fmt.Errorf("compliance: marshal audit head: %w", err)
 	}
-	if err := p.storage.Put(ctx, api.Entry{Key: []byte(auditHeadKey), Value: headData}); err != nil {
-		return fmt.Errorf("compliance: persisting audit head: %w", err)
+	if err := p.storage.Batch(ctx, []api.BatchOp{
+		{Entry: api.Entry{Key: []byte(auditKey(seq)), Value: recData}},
+		{Entry: api.Entry{Key: []byte(auditHeadKey), Value: headData}},
+	}); err != nil {
+		return fmt.Errorf("compliance: persisting audit record %d: %w", seq, err)
 	}
 
 	p.headSeq = seq
@@ -145,7 +192,7 @@ func (p *Plugin) VerifyChain(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("compliance: audit chain verify: re-marshal seq %d: %w", seq, err)
 		}
-		expected := computeHash(seq, rec.PrevHash, evData)
+		expected := p.computeHashKeyed(seq, rec.PrevHash, evData)
 		if expected != rec.Hash {
 			return fmt.Errorf("compliance: audit chain broken at seq %d: hash mismatch (expected %q, stored %q) — record has been tampered with", seq, expected, rec.Hash)
 		}

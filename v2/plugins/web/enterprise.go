@@ -141,6 +141,9 @@ func (p *Plugin) handleSTSAssumeRole(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if principal, ok := principalFromContext(r.Context()); ok && req.UserID == "" && req.OIDCIDToken == "" && req.LDAPUser == "" {
+		req.UserID = principal.Subject
+	}
 	result, err := p.sts.AssumeRole(r.Context(), req)
 	if err != nil {
 		http.Error(w, "assume-role failed: "+err.Error(), http.StatusBadRequest)

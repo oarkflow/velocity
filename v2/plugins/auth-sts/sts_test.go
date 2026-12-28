@@ -34,7 +34,7 @@ func (f *fakeAuthenticator) Authenticate(_ context.Context, credential any) (api
 
 func newTestKernel(t *testing.T) *kernel.Kernel {
 	t.Helper()
-	return kernel.New(kernel.Manifest{Plugins: []kernel.PluginSpec{{Name: PluginName, Enabled: true}}})
+	return kernel.New(kernel.Manifest{Plugins: []kernel.PluginSpec{{Name: PluginName, Enabled: true, Config: map[string]any{"allow_direct_assume_role": true, "trusted_role_arns": []any{"arn:velocity:role/admin", "arn:velocity:role/x"}, "allowed_policy_arns": []any{"arn:velocity:policy/read-only"}}}}})
 }
 
 func TestAssumeRole_DirectAndAuthenticate(t *testing.T) {
@@ -109,7 +109,7 @@ func TestAssumeRole_WithWebIdentityFailsWithoutOIDCWired(t *testing.T) {
 func TestAssumeRole_WithWebIdentity_FederatesViaRealOIDCCredentialType(t *testing.T) {
 	k := kernel.New(kernel.Manifest{Plugins: []kernel.PluginSpec{
 		{Name: "fake-oidc", Enabled: true},
-		{Name: PluginName, Enabled: true},
+		{Name: PluginName, Enabled: true, Config: map[string]any{"allow_direct_assume_role": true, "trusted_role_arns": []any{"arn:velocity:role/admin", "arn:velocity:role/x"}, "allowed_policy_arns": []any{"arn:velocity:policy/read-only"}}},
 	}})
 
 	fake := &fakeAuthenticator{
@@ -136,6 +136,7 @@ func TestAssumeRole_WithWebIdentity_FederatesViaRealOIDCCredentialType(t *testin
 	// Set after Init: Init unconditionally (re)computes roleMappings from
 	// manifest config, which would otherwise clobber a pre-Init value.
 	p.roleMappings = map[string]string{"reader": "arn:velocity:policy/read-only"}
+	p.allowedPolicies["arn:velocity:policy/read-only"] = true
 
 	res, err := p.AssumeRole(context.Background(), AssumeRoleRequest{
 		RoleARN: "arn:velocity:role/x", RoleSessionName: "s", OIDCIDToken: "valid-token",
@@ -162,7 +163,7 @@ func TestAssumeRole_WithWebIdentity_FederatesViaRealOIDCCredentialType(t *testin
 func TestAssumeRole_WithWebIdentity_RejectsFailedFederatedAuth(t *testing.T) {
 	k := kernel.New(kernel.Manifest{Plugins: []kernel.PluginSpec{
 		{Name: "fake-oidc", Enabled: true},
-		{Name: PluginName, Enabled: true},
+		{Name: PluginName, Enabled: true, Config: map[string]any{"allow_direct_assume_role": true, "trusted_role_arns": []any{"arn:velocity:role/admin", "arn:velocity:role/x"}, "allowed_policy_arns": []any{"arn:velocity:policy/read-only"}}},
 	}})
 	fake := &fakeAuthenticator{name: "fake-oidc", wantErr: errors.New("token expired")}
 	if err := k.Registry().Provide("fake-oidc", fake); err != nil {
@@ -183,7 +184,7 @@ func TestAssumeRole_WithWebIdentity_RejectsFailedFederatedAuth(t *testing.T) {
 func TestAssumeRole_WithLDAP_FederatesViaRealLDAPCredentialType(t *testing.T) {
 	k := kernel.New(kernel.Manifest{Plugins: []kernel.PluginSpec{
 		{Name: "fake-ldap", Enabled: true},
-		{Name: PluginName, Enabled: true},
+		{Name: PluginName, Enabled: true, Config: map[string]any{"allow_direct_assume_role": true, "trusted_role_arns": []any{"arn:velocity:role/admin", "arn:velocity:role/x"}, "allowed_policy_arns": []any{"arn:velocity:policy/read-only"}}},
 	}})
 	fake := &fakeAuthenticator{
 		name: "fake-ldap",

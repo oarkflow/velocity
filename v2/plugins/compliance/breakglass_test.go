@@ -19,7 +19,7 @@ func TestBreakGlass_ValidGrantIsAuditedAndRevocable(t *testing.T) {
 
 	grant, err := p.BreakGlassGrant(ctx,
 		api.BreakGlassRequest{Requestor: "alice", Reason: "prod incident", Resource: "bucket/critical"},
-		api.Principal{Subject: "bob"},
+		api.Principal{Subject: "bob", Roles: []string{"admin"}},
 	)
 	if err != nil {
 		t.Fatalf("BreakGlassGrant: %v", err)
@@ -72,7 +72,7 @@ func TestBreakGlass_UninitializedRejectsRatherThanNoop(t *testing.T) {
 
 	_, err := p.BreakGlassGrant(ctx,
 		api.BreakGlassRequest{Requestor: "alice", Reason: "x", Resource: "y"},
-		api.Principal{Subject: "bob"},
+		api.Principal{Subject: "bob", Roles: []string{"admin"}},
 	)
 	if err == nil {
 		t.Fatal("expected an error granting break-glass access on an uninitialized plugin, not a silent no-op")

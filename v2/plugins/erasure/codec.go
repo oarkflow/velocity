@@ -234,19 +234,30 @@ func (c *Codec) Encode(data []byte) ([][]byte, error) {
 // shards, where a missing/corrupt shard is represented by a nil entry.
 // Returns an error if fewer than DataShards shards are present.
 func (c *Codec) Decode(shards [][]byte, originalSize int) ([]byte, error) {
+	if originalSize < 0 {
+		return nil, fmt.Errorf("original size must not be negative (got %d)", originalSize)
+	}
+	if originalSize == 0 {
+		return []byte{}, nil
+	}
 	if len(shards) != c.config.TotalShards() {
 		return nil, fmt.Errorf("expected %d shards, got %d", c.config.TotalShards(), len(shards))
 	}
 
 	available := 0
 	shardSize := 0
-	for _, s := range shards {
+	for i, s := range shards {
 		if s != nil {
 			available++
 			if shardSize == 0 {
 				shardSize = len(s)
+			} else if len(s) != shardSize {
+				return nil, fmt.Errorf("shard %d length %d != shard size %d", i, len(s), shardSize)
 			}
 		}
+	}
+	if originalSize > shardSize*c.config.DataShards {
+		return nil, fmt.Errorf("original size %d exceeds reconstructed capacity %d", originalSize, shardSize*c.config.DataShards)
 	}
 	if available < c.config.DataShards {
 		return nil, fmt.Errorf("need at least %d shards to reconstruct, only %d available", c.config.DataShards, available)
@@ -267,10 +278,7 @@ func (c *Codec) Decode(shards [][]byte, originalSize int) ([]byte, error) {
 		for i := 0; i < c.config.DataShards; i++ {
 			result = append(result, shards[i]...)
 		}
-		if originalSize > 0 && originalSize < len(result) {
-			result = result[:originalSize]
-		}
-		return result, nil
+		return result[:originalSize], nil
 	}
 
 	subMatrixRows := make([]int, 0, c.config.DataShards)
@@ -303,10 +311,7 @@ func (c *Codec) Decode(shards [][]byte, originalSize int) ([]byte, error) {
 	for i := 0; i < c.config.DataShards; i++ {
 		result = append(result, reconstructed[i]...)
 	}
-	if originalSize > 0 && originalSize < len(result) {
-		result = result[:originalSize]
-	}
-	return result, nil
+	return result[:originalSize], nil
 }
 
 // Verify recomputes parity from the data shards and compares against the

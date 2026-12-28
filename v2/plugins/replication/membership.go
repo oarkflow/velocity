@@ -105,6 +105,15 @@ func (m *Membership) removeMember(id string) {
 // from. Called by Plugin's central dispatcher (see plugin.go) after it
 // decodes the frameEnvelope and routes Kind=="control" frames here.
 func (m *Membership) HandleControl(from api.NodeInfo, msg controlMsg) {
+	// Sender identity must match claimed node for join/heartbeat/leave.
+	if msg.Type == "join" || msg.Type == "heartbeat" || msg.Type == "leave" {
+		if from.ID == "" || msg.Node.ID != from.ID {
+			return
+		}
+	}
+	if len(msg.Nodes) > 1000 {
+		return
+	}
 	switch msg.Type {
 	case "join":
 		joiner := msg.Node
@@ -122,6 +131,14 @@ func (m *Membership) HandleControl(from api.NodeInfo, msg controlMsg) {
 
 	case "nodelist":
 		for _, n := range msg.Nodes {
+			// Do not let gossip overwrite an existing member's address;
+			// only the member itself (join/heartbeat) can do that.
+			m.mu.RLock()
+			existing, exists := m.members[n.ID]
+			m.mu.RUnlock()
+			if exists && existing.Address != n.Address {
+				continue
+			}
 			isNew := m.mergeMember(n)
 			if isNew && m.bus != nil {
 				m.bus.Publish(context.Background(), api.Event{Topic: api.TopicClusterJoin, Source: "replication", Payload: n})
@@ -146,7 +163,19 @@ func (m *Membership) HandleControl(from api.NodeInfo, msg controlMsg) {
 // mergeMember adds or refreshes a member entry. Returns true if the
 // member was not previously known.
 func (m *Membership) mergeMember(n api.NodeInfo) bool {
-	if n.ID == "" || n.ID == m.self.ID {
+	if n.ID == "" || n.ID == m.self.ID || len(n.ID) > 128 {
+		return false
+	}
+	if n.Address != "" {
+		if err := validatePeerAddress(n.Address); err != nil {
+			return false
+		}
+	}
+	m.mu.RLock()
+	count := len(m.members)
+	_, exists := m.members[n.ID]
+	m.mu.RUnlock()
+	if !exists && count >= 1000 {
 		return false
 	}
 	m.mu.Lock()
@@ -222,7 +251,11 @@ func (m *Membership) Start() {
 
 // Stop halts the heartbeat loop.
 func (m *Membership) Stop() {
-	close(m.stopCh)
+	select {
+	case <-m.stopCh:
+	default:
+		close(m.stopCh)
+	}
 	m.wg.Wait()
 }
 

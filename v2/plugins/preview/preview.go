@@ -63,7 +63,14 @@ func ViewObject(ctx context.Context, store Reader, bucket, key string) error {
 	}
 	defer rc.Close()
 
+	if meta.Size > defaultMaxFileSize {
+		return fmt.Errorf("object exceeds max preview size (%d > %d bytes)", meta.Size, defaultMaxFileSize)
+	}
 	ext := path.Ext(key)
+	// sanitize extension
+	if len(ext) > 16 || strings.ContainsAny(ext, "/\\") {
+		ext = ""
+	}
 	if ext == "" {
 		ext = extensionForContentType(meta.ContentType)
 	}
@@ -83,9 +90,14 @@ func ViewObject(ctx context.Context, store Reader, bucket, key string) error {
 		f.Close()
 		return fmt.Errorf("failed to set secure permissions on temp file: %w", err)
 	}
-	if _, err := io.Copy(f, rc); err != nil {
+	n, err := io.Copy(f, io.LimitReader(rc, defaultMaxFileSize+1))
+	if err != nil {
 		f.Close()
 		return fmt.Errorf("failed to write to temp file: %w", err)
+	}
+	if n > defaultMaxFileSize {
+		f.Close()
+		return fmt.Errorf("object exceeds max preview size")
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("failed to close temp file: %w", err)
@@ -122,6 +134,7 @@ func ViewFolder(ctx context.Context, store Reader, bucket, prefix string, opts F
 		maxTotal = defaultMaxTotalSize
 	}
 	var total int64
+	seenDst := map[string]bool{}
 	for _, obj := range objects {
 		if strings.HasSuffix(obj.Key, "/") {
 			continue
@@ -129,7 +142,18 @@ func ViewFolder(ctx context.Context, store Reader, bucket, prefix string, opts F
 		if obj.Size > maxFile {
 			return fmt.Errorf("object %s exceeds max file size (%d > %d bytes)", obj.Key, obj.Size, maxFile)
 		}
+		if obj.Size < 0 {
+			return fmt.Errorf("object %s has negative size", obj.Key)
+		}
 		total += obj.Size
+		if total < 0 {
+			return fmt.Errorf("folder size overflow")
+		}
+		relCheck := strings.ToLower(strings.TrimPrefix(obj.Key, prefix))
+		if seenDst[relCheck] {
+			return fmt.Errorf("duplicate/colliding object path %s", obj.Key)
+		}
+		seenDst[relCheck] = true
 	}
 	if total > maxTotal {
 		return fmt.Errorf("folder exceeds max total size (%d > %d bytes)", total, maxTotal)
@@ -157,7 +181,7 @@ func ViewFolder(ctx context.Context, store Reader, bucket, prefix string, opts F
 		if err != nil {
 			return fmt.Errorf("object %s: %w", obj.Key, err)
 		}
-		if err := materialise(ctx, store, bucket, obj.Key, dst); err != nil {
+		if err := materialise(ctx, store, bucket, obj.Key, dst, maxFile); err != nil {
 			return err
 		}
 	}
@@ -174,7 +198,7 @@ func ViewFolder(ctx context.Context, store Reader, bucket, prefix string, opts F
 }
 
 // materialise copies one object to dst, creating parent directories.
-func materialise(ctx context.Context, store Reader, bucket, key, dst string) error {
+func materialise(ctx context.Context, store Reader, bucket, key, dst string, maxBytes ...int64) error {
 	rc, _, err := store.GetObject(ctx, bucket, key, "")
 	if err != nil {
 		return fmt.Errorf("failed to get object %s: %w", key, err)
@@ -184,13 +208,22 @@ func materialise(ctx context.Context, store Reader, bucket, key, dst string) err
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return fmt.Errorf("failed to create directory for %s: %w", key, err)
 	}
-	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create file for %s: %w", key, err)
 	}
-	if _, err := io.Copy(f, rc); err != nil {
+	limit := int64(defaultMaxFileSize)
+	if len(maxBytes) > 0 && maxBytes[0] > 0 {
+		limit = maxBytes[0]
+	}
+	n, err := io.Copy(f, io.LimitReader(rc, limit+1))
+	if err != nil {
 		f.Close()
 		return fmt.Errorf("failed to write %s: %w", key, err)
+	}
+	if n > limit {
+		f.Close()
+		return fmt.Errorf("object %s exceeds max file size during copy", key)
 	}
 	return f.Close()
 }

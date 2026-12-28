@@ -97,7 +97,8 @@ func TestAuthenticate_RejectsExpiredToken(t *testing.T) {
 	if err := p.Init(context.Background(), k); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	tok, err := p.Issue("alice", nil, -time.Minute) // already expired
+	tok, err := p.Issue("alice", nil, time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}

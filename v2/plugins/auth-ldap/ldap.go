@@ -179,7 +179,13 @@ func (p *Plugin) Authorize(ctx context.Context, principal api.Principal, action,
 }
 
 func (p *Plugin) authenticate(username, password string) (*User, error) {
+	if username == "" || password == "" {
+		return nil, fmt.Errorf("ldap: username and non-empty password required (empty-password bind refused)")
+	}
 	cfg := p.cfg
+	if cfg.ServerURL == "" {
+		return nil, fmt.Errorf("ldap: not initialized")
+	}
 
 	conn, err := p.connect()
 	if err != nil {
@@ -197,7 +203,10 @@ func (p *Plugin) authenticate(username, password string) (*User, error) {
 		return nil, fmt.Errorf("ldap: user search failed: %w", err)
 	}
 	if len(entries) == 0 {
-		return nil, fmt.Errorf("ldap: user %q not found", username)
+		return nil, fmt.Errorf("ldap: authentication failed")
+	}
+	if len(entries) > 1 {
+		return nil, fmt.Errorf("ldap: ambiguous user search (%d entries)", len(entries))
 	}
 	userDN := entries[0]["dn"]
 	if userDN == "" {
@@ -238,7 +247,7 @@ func (p *Plugin) connect() (net.Conn, error) {
 		if idx := strings.LastIndex(tlsHostname, ":"); idx >= 0 {
 			tlsHostname = tlsHostname[:idx]
 		}
-		tlsConfig := &tls.Config{ServerName: tlsHostname, InsecureSkipVerify: cfg.TLSInsecure}
+		tlsConfig := &tls.Config{ServerName: tlsHostname, InsecureSkipVerify: cfg.TLSInsecure, MinVersion: tls.VersionTLS12}
 		return tls.DialWithDialer(&dialer, "tcp", host, tlsConfig)
 	}
 	return dialer.Dial("tcp", host)
@@ -276,6 +285,9 @@ func (p *Plugin) buildUser(attrs map[string]string) *User {
 // ---- LDAP bind/search wire operations ----
 
 func bind(conn net.Conn, dn, password string) error {
+	if dn != "" && password == "" {
+		return fmt.Errorf("ldap: empty-password bind refused")
+	}
 	version := berEncodeInteger(3)
 	name := berEncodeOctetString([]byte(dn))
 	authTLV := berEncodeContextPrimitive(0, []byte(password))
@@ -497,8 +509,14 @@ func berReadMessage(conn net.Conn) ([]byte, error) {
 	}
 	length := int(lenBuf[0])
 	var lenBytes []byte
+	if lenBuf[0] == 0x80 {
+		return nil, fmt.Errorf("ldap: indefinite BER length refused")
+	}
 	if lenBuf[0]&0x80 != 0 {
 		numBytes := int(lenBuf[0] & 0x7F)
+		if numBytes > 4 {
+			return nil, fmt.Errorf("ldap: BER length too large")
+		}
 		lenBytes = make([]byte, numBytes)
 		if _, err := readFull(conn, lenBytes); err != nil {
 			return nil, err
@@ -507,6 +525,9 @@ func berReadMessage(conn net.Conn) ([]byte, error) {
 		for _, b := range lenBytes {
 			length = length<<8 | int(b)
 		}
+	}
+	if length < 0 || length > 1<<20 {
+		return nil, fmt.Errorf("ldap: BER message too large %d", length)
 	}
 	content := make([]byte, length)
 	if length > 0 {

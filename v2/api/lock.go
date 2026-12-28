@@ -12,6 +12,13 @@ type LockHandle interface {
 	Renew(ctx context.Context, ttl time.Duration) error
 }
 
+// FencingLockHandle exposes owner + monotonic fencing token.
+type FencingLockHandle interface {
+	LockHandle
+	Owner() string
+	FencingToken() int64
+}
+
 // LockService is a TTL-based lock, ported from v1's pkg/lock
 // (VelocityLocker). Acquire does not block or retry: a key already held
 // returns an error immediately, mirroring v1's behavior — callers wanting

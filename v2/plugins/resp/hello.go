@@ -21,7 +21,7 @@ var connIDCounter int64
 // (real Redis does this too — a client sending "HELLO 3" gets a
 // RESP3-map-shaped reply describing the server, not a RESP2 array), so
 // w.proto is updated before this function encodes anything.
-func (p *Plugin) cmdHello(w *Writer, args []string) {
+func (p *Plugin) cmdHello(w *Writer, args []string, cs *connState) {
 	newProto := w.proto
 	if newProto == 0 {
 		newProto = 2
@@ -33,6 +33,31 @@ func (p *Plugin) cmdHello(w *Writer, args []string) {
 			return
 		}
 		newProto = v
+	}
+	// HELLO [ver] [AUTH user pass] [SETNAME name] — AUTH is actually checked.
+	for i := 1; i < len(args); i++ {
+		switch {
+		case i+2 < len(args)+0 && (args[i] == "AUTH" || args[i] == "auth"):
+			if i+2 >= len(args) {
+				w.WriteError("ERR syntax error")
+				return
+			}
+			if !p.checkAuth(args[i+1], args[i+2]) {
+				w.WriteError("WRONGPASS invalid username-password pair")
+				return
+			}
+			if cs != nil {
+				cs.authed = true
+			}
+			i += 2
+		case args[i] == "SETNAME" || args[i] == "setname":
+			i++
+		}
+	}
+	if !cs.authed && p.password != "" {
+		// Still answer HELLO shape? Real Redis requires AUTH in HELLO or prior AUTH.
+		w.WriteError("NOAUTH Authentication required.")
+		return
 	}
 	w.proto = newProto
 

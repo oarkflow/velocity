@@ -2,6 +2,7 @@ package resp
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -42,9 +43,15 @@ type Plugin struct {
 	// rateOpsPerSec/rateBurst == 0 (the default) disables per-connection
 	// command rate limiting entirely. maxConnections == 0 (the default)
 	// disables the connection cap. All purely additive.
-	rateOpsPerSec  int
-	rateBurst      int
-	maxConnections int
+	rateOpsPerSec        int
+	rateBurst            int
+	maxConnections       int
+	password             string
+	username             string
+	allowUnauthenticated bool
+	maxBulkBytes         int
+	maxArgs              int
+	idleTimeout          time.Duration
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -118,7 +125,7 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 		}
 	}
 
-	p.addr = k.Config().Scoped("resp").String("addr", ":6380")
+	p.addr = k.Config().Scoped("resp").String("addr", "127.0.0.1:6380")
 
 	p.tlsCertFile = k.Config().Scoped("resp").String("tls_cert_file", "")
 	p.tlsKeyFile = k.Config().Scoped("resp").String("tls_key_file", "")
@@ -126,13 +133,26 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 		return fmt.Errorf("resp: both tls_cert_file and tls_key_file must be set together (or both left empty for plain TCP), got cert=%q key=%q", p.tlsCertFile, p.tlsKeyFile)
 	}
 
-	p.rateOpsPerSec = k.Config().Scoped("resp").Int("rate_limit_ops_per_sec", 0)
-	p.rateBurst = k.Config().Scoped("resp").Int("rate_limit_burst", 0)
-	p.maxConnections = k.Config().Scoped("resp").Int("max_connections", 0)
+	// Sane defaults ON (0 in config = default; negative = explicitly disabled).
+	p.rateOpsPerSec = k.Config().Scoped("resp").Int("rate_limit_ops_per_sec", 10000)
+	p.rateBurst = k.Config().Scoped("resp").Int("rate_limit_burst", 10000)
+	p.maxConnections = k.Config().Scoped("resp").Int("max_connections", 1024)
+	p.password = k.Config().Scoped("resp").String("password", "")
+	if p.password == "" {
+		p.password = k.Config().Scoped("resp").String("requirepass", "")
+	}
+	p.username = k.Config().Scoped("resp").String("username", "default")
+	p.allowUnauthenticated = k.Config().Scoped("resp").Bool("allow_unauthenticated", false)
+	p.maxBulkBytes = k.Config().Scoped("resp").Int("max_bulk_bytes", 16<<20)
+	p.maxArgs = k.Config().Scoped("resp").Int("max_args", 1024)
+	p.idleTimeout = k.Config().Scoped("resp").Duration("idle_timeout", 5*time.Minute)
 	return nil
 }
 
 func (p *Plugin) Start(ctx context.Context) error {
+	if err := refuseNonLoopback("resp", p.addr, p.password != "", p.allowUnauthenticated); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", p.addr)
 	if err != nil {
 		return fmt.Errorf("resp: listen: %w", err)
@@ -143,15 +163,52 @@ func (p *Plugin) Start(ctx context.Context) error {
 			ln.Close()
 			return fmt.Errorf("resp: loading TLS cert/key: %w", err)
 		}
-		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	}
+	if !listenerIsLoopback(ln) && p.password == "" && !p.allowUnauthenticated {
+		ln.Close()
+		return refuseNonLoopback("resp", ln.Addr().String(), false, false)
 	}
 	p.mu.Lock()
 	p.listener = ln
 	p.mu.Unlock()
-
+	if p.logger != nil {
+		p.logger.Info("resp: listening", "addr", ln.Addr().String(), "authenticated", p.password != "")
+	}
 	p.wg.Add(1)
 	go p.acceptLoop()
 	return nil
+}
+
+// ServeListener serves on a caller-supplied listener with the same
+// non-loopback-without-password refusal (based on actual bound address).
+func (p *Plugin) ServeListener(ln net.Listener) error {
+	if ln == nil {
+		return fmt.Errorf("resp: nil listener")
+	}
+	if !listenerIsLoopback(ln) && p.password == "" && !p.allowUnauthenticated {
+		return fmt.Errorf("resp: refusing non-loopback listener %q without a password", ln.Addr().String())
+	}
+	p.mu.Lock()
+	p.listener = ln
+	p.mu.Unlock()
+	if p.logger != nil {
+		p.logger.Info("resp: listening", "addr", ln.Addr().String(), "authenticated", p.password != "")
+	}
+	p.wg.Add(1)
+	go p.acceptLoop()
+	return nil
+}
+func (p *Plugin) checkAuth(user, pass string) bool {
+	if p.password == "" {
+		return true
+	}
+	if user == "" {
+		user = "default"
+	}
+	u := subtle.ConstantTimeCompare([]byte(user), []byte(p.username)) == 1
+	pw := subtle.ConstantTimeCompare([]byte(pass), []byte(p.password)) == 1
+	return u && pw
 }
 
 // Addr returns the real listening address (useful when addr was ":0" for
@@ -205,9 +262,15 @@ func (p *Plugin) handleConn(conn net.Conn) {
 	}()
 
 	r := NewReader(conn)
+	if p.maxBulkBytes > 0 {
+		r.maxBulk = p.maxBulkBytes
+	}
+	if p.maxArgs > 0 {
+		r.maxArgs = p.maxArgs
+	}
 	w := NewWriter(conn)
 	ctx := context.Background()
-	cs := &connState{}
+	cs := &connState{authed: p.password == ""}
 
 	var limiter *tokenBucket
 	if p.rateOpsPerSec > 0 {
@@ -219,6 +282,9 @@ func (p *Plugin) handleConn(conn net.Conn) {
 	}
 
 	for {
+		if p.idleTimeout > 0 {
+			conn.SetReadDeadline(time.Now().Add(p.idleTimeout))
+		}
 		args, err := r.ReadCommand()
 		if err != nil {
 			return
@@ -239,6 +305,12 @@ func (p *Plugin) handleConn(conn net.Conn) {
 			continue
 		}
 		if isSubscribeCommand(args[0]) {
+			if !cs.authed {
+				w.WriteError("NOAUTH Authentication required.")
+				w.Flush()
+				continue
+			}
+			conn.SetReadDeadline(time.Time{})
 			// cmdSubscribe owns the connection's read/write loop for the
 			// rest of its lifetime (real Redis subscriber-mode semantics)
 			// — it never returns control back here. Real Redis also
@@ -263,6 +335,7 @@ func (p *Plugin) handleConn(conn net.Conn) {
 		// single-command latency is unchanged — see HasCompleteCommand
 		// for why "fully" matters here.
 		if !r.HasCompleteCommand() {
+			conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if err := w.Flush(); err != nil {
 				return
 			}

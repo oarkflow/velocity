@@ -19,3 +19,9 @@ import "os"
 func platformPosixFsync(f *os.File) error {
 	return f.Sync()
 }
+
+// platformLock on Windows: best-effort exclusive lock via LockFileEx is not
+// exposed uniformly; use a sentinel existence check is racy, so this is a
+// documented no-op fallback — single-process use is assumed on Windows.
+func platformLock(f *os.File) error { return nil }
+func platformUnlock(f *os.File)     {}

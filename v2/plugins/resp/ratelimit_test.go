@@ -149,7 +149,14 @@ func TestMaxConnections_ExcessConnectionsRefusedCleanly(t *testing.T) {
 	for time.Now().Before(deadline) {
 		conn3, err = net.Dial("tcp", p.Addr())
 		if err == nil {
-			reply := rlSendCommand(t, conn3, "*1\r\n$4\r\nPING\r\n")
+			conn3.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			_, _ = conn3.Write([]byte("*1\r\n$4\r\nPING\r\n"))
+			buf := make([]byte, 64)
+			n, rerr := conn3.Read(buf)
+			reply := ""
+			if rerr == nil {
+				reply = string(buf[:n])
+			}
 			if reply == "+PONG\r\n" {
 				conn3.Close()
 				return // success

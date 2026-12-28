@@ -33,3 +33,13 @@ type DocumentService interface {
 	// a path that doesn't exist is not an error (idempotent).
 	Delete(ctx context.Context, key, path string) error
 }
+
+// DocumentQueryService is an OPTIONAL DocumentService capability: equality
+// query on a dot path, with optional maintained secondary indexes.
+// CreateIndex registers path for index maintenance on every write; Query
+// uses the index when one exists for path and otherwise scans.
+type DocumentQueryService interface {
+	CreateIndex(ctx context.Context, path string) error
+	Query(ctx context.Context, path string, value any) ([]string, error)
+	DeleteDocument(ctx context.Context, key string) error
+}

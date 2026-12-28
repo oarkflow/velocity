@@ -36,6 +36,9 @@ func (p *Plugin) MaskWithStrategy(ctx context.Context, resource string, strategy
 		return fmt.Errorf("%w: cannot mask %q", errNotInitialized, resource)
 	}
 
+	if protectedResource(resource) {
+		return fmt.Errorf("compliance: refusing to mask/anonymize protected resource %q", resource)
+	}
 	data, ok, err := p.storage.Get(ctx, []byte(resource))
 	if err != nil {
 		return fmt.Errorf("compliance: reading %q for masking: %w", resource, err)
@@ -56,4 +59,13 @@ func (p *Plugin) MaskWithStrategy(ctx context.Context, resource string, strategy
 		Detail:   map[string]any{"strategy": string(strategy)},
 	})
 	return nil
+}
+
+func protectedResource(resource string) bool {
+	for _, prefix := range []string{"iam/", "secret/", "secret2/", "compliance/", "tenancy/", "raft/", "lock:", "notifications/"} {
+		if strings.HasPrefix(resource, prefix) {
+			return true
+		}
+	}
+	return false
 }

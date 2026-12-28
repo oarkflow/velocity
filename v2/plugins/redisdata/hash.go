@@ -6,58 +6,82 @@ import (
 	"github.com/oarkflow/velocity/v2/api"
 )
 
-// Hash on-disk layout: redisdata/hash/<key>/field/<field> -> value.
-// HSet/HGet/HDel are direct O(1) point operations; HGetAll/HLen are
-// O(field count) prefix scans.
-
-func hashFieldKey(key, field string) []byte {
-	return []byte("redisdata/hash/" + key + "/field/" + field)
+func hashFieldKey(ctx context.Context, key, field string) []byte {
+	return []byte(structPrefix(ctx, "hash", key) + "field/" + escapeSeg(field))
 }
-
-func hashPrefix(key string) []byte {
-	return []byte("redisdata/hash/" + key + "/field/")
+func hashPrefix(ctx context.Context, key string) []byte {
+	return []byte(structPrefix(ctx, "hash", key) + "field/")
 }
 
 func (p *Plugin) HSet(ctx context.Context, key, field string, value []byte) error {
-	return p.storage.Put(ctx, api.Entry{Key: hashFieldKey(key, field), Value: value})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, exists, err := p.checkTypeLocked(ctx, key, "hash")
+	if err != nil {
+		return err
+	}
+	ops := []api.BatchOp{{Entry: api.Entry{Key: hashFieldKey(ctx, key, field), Value: value}}}
+	if !exists {
+		ops = append(ops, registryOp(ctx, key, "hash", 0))
+	}
+	return p.storage.Batch(ctx, ops)
 }
 
 func (p *Plugin) HGet(ctx context.Context, key, field string) ([]byte, bool, error) {
-	return p.storage.Get(ctx, hashFieldKey(key, field))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "hash"); err != nil {
+		return nil, false, err
+	}
+	return p.storage.Get(ctx, hashFieldKey(ctx, key, field))
 }
 
 func (p *Plugin) HDel(ctx context.Context, key, field string) error {
-	return p.storage.Delete(ctx, hashFieldKey(key, field))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "hash"); err != nil {
+		return err
+	}
+	k := hashFieldKey(ctx, key, field)
+	if _, ok, err := p.storage.Get(ctx, k); err != nil {
+		return err
+	} else if !ok {
+		return nil
+	}
+	ops := []api.BatchOp{{Delete: true, Entry: api.Entry{Key: k}}}
+	if n, err := p.countPrefix(ctx, hashPrefix(ctx, key)); err != nil {
+		return err
+	} else if n == 1 {
+		ops = append(ops, registryDeleteOp(ctx, key))
+	}
+	return p.storage.Batch(ctx, ops)
 }
 
 func (p *Plugin) HGetAll(ctx context.Context, key string) (map[string][]byte, error) {
-	it, err := p.storage.Scan(ctx, hashPrefix(key))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "hash"); err != nil {
+		return nil, err
+	}
+	it, err := p.storage.Scan(ctx, hashPrefix(ctx, key))
 	if err != nil {
 		return nil, err
 	}
 	defer it.Close()
-
-	prefixLen := len(hashPrefix(key))
+	prefixLen := len(hashPrefix(ctx, key))
 	out := make(map[string][]byte)
 	for it.Next() {
-		full := it.Key()
-		field := string(full[prefixLen:])
-		v := make([]byte, len(it.Value()))
-		copy(v, it.Value())
-		out[field] = v
+		field := string(unescapeBytes(it.Key()[prefixLen:]))
+		out[field] = append([]byte(nil), it.Value()...)
 	}
 	return out, it.Err()
 }
 
 func (p *Plugin) HLen(ctx context.Context, key string) (int64, error) {
-	it, err := p.storage.Scan(ctx, hashPrefix(key))
-	if err != nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, _, err := p.checkTypeLocked(ctx, key, "hash"); err != nil {
 		return 0, err
 	}
-	defer it.Close()
-	var n int64
-	for it.Next() {
-		n++
-	}
-	return n, it.Err()
+	return p.countPrefix(ctx, hashPrefix(ctx, key))
 }

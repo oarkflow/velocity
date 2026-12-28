@@ -1,45 +1,38 @@
 package kernel
 
 import (
-	"fmt"
-	"log"
+	"log/slog"
 	"os"
-	"strings"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
 
-// stdLogger is the default api.Logger implementation: a thin leveled
-// wrapper over the standard library logger. It exists so the kernel and
-// every plugin have a working logger out of the box with zero external
-// dependencies; a plugin (or cmd/velocityd) wanting structured/JSON
-// logging can swap this out by implementing api.Logger itself.
-type stdLogger struct {
-	l *log.Logger
+// slogLogger adapts *slog.Logger to api.Logger. The kernel logs
+// through slog (structured, level-filtered, handler-swappable via
+// WithLogger/WithLogLevel) instead of the previous hardcoded stdlib
+// logger that printed Debug unconditionally.
+type slogLogger struct{ l *slog.Logger }
+
+func newSlogLogger(level slog.Level) *slogLogger {
+	return &slogLogger{l: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
 }
 
-func newLogger() *stdLogger {
-	return &stdLogger{l: log.New(os.Stderr, "", log.LstdFlags)}
+func (s *slogLogger) withPlugin(name string) *slogLogger {
+	return &slogLogger{l: s.l.With("plugin", name)}
 }
 
-func (s *stdLogger) log(level, msg string, kv ...any) {
-	if len(kv) == 0 {
-		s.l.Printf("[%s] %s", level, msg)
-		return
+func sanitizeKV(kv []any) []any {
+	if len(kv)%2 == 0 {
+		return kv
 	}
-	pairs := make([]string, 0, len(kv)/2+1)
-	for i := 0; i+1 < len(kv); i += 2 {
-		pairs = append(pairs, fmt.Sprintf("%v=%v", kv[i], kv[i+1]))
-	}
-	if len(kv)%2 == 1 {
-		pairs = append(pairs, fmt.Sprintf("%v", kv[len(kv)-1]))
-	}
-	s.l.Printf("[%s] %s %s", level, msg, strings.Join(pairs, " "))
+	out := make([]any, 0, len(kv)+1)
+	out = append(out, kv...)
+	return append(out, "<missing value>")
 }
 
-func (s *stdLogger) Debug(msg string, kv ...any) { s.log("DEBUG", msg, kv...) }
-func (s *stdLogger) Info(msg string, kv ...any)  { s.log("INFO", msg, kv...) }
-func (s *stdLogger) Warn(msg string, kv ...any)  { s.log("WARN", msg, kv...) }
-func (s *stdLogger) Error(msg string, kv ...any) { s.log("ERROR", msg, kv...) }
+func (s *slogLogger) Debug(msg string, kv ...any) { s.l.Debug(msg, sanitizeKV(kv)...) }
+func (s *slogLogger) Info(msg string, kv ...any)  { s.l.Info(msg, sanitizeKV(kv)...) }
+func (s *slogLogger) Warn(msg string, kv ...any)  { s.l.Warn(msg, sanitizeKV(kv)...) }
+func (s *slogLogger) Error(msg string, kv ...any) { s.l.Error(msg, sanitizeKV(kv)...) }
 
-var _ api.Logger = (*stdLogger)(nil)
+var _ api.Logger = (*slogLogger)(nil)

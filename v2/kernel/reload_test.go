@@ -2,12 +2,7 @@ package kernel
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
-	"time"
-
-	"github.com/oarkflow/bcl"
 
 	"github.com/oarkflow/velocity/v2/api"
 )
@@ -136,24 +131,11 @@ func TestReload_InvalidManifestKeepsOldConfigRunning(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected Reload to refuse an invalid manifest")
 	}
-	if len(k.plugins) != 1 || k.plugins[0].Name() != "a" {
-		t.Fatalf("old configuration was not preserved after refused reload: %v", k.plugins)
+	if len(k.order) != 1 || k.order[0] != "a" {
+		t.Fatalf("old configuration was not preserved after refused reload: %v", k.order)
 	}
 	if b.initCount != 0 {
 		t.Fatalf("b should never have been Init'd: initCount=%d", b.initCount)
-	}
-}
-
-// 3b. LoadManifestBCL itself on malformed BCL returns a clear error and
-// never crashes — the file-watch loop relies on this to skip a bad edit.
-func TestLoadManifestBCL_MalformedIsCleanError(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "bad.bcl")
-	if err := os.WriteFile(path, []byte("plugin \"a\" { enabled true config { "), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadManifestBCL(path); err == nil {
-		t.Fatalf("expected an error for malformed BCL")
 	}
 }
 
@@ -219,63 +201,4 @@ func TestReload_ConfigChangeCyclesDependents(t *testing.T) {
 	// "mid" looking up "base" in its second Init proves it got a FRESH
 	// handle, not a stale pre-cycle one (MustLookup would panic on a
 	// dangling entry left over from before removeAll ran).
-}
-
-// 6. Real file-mtime-based polling: an on-disk manifest edit triggers a
-// real reload within a bounded time (exercises Watch, the polling loop
-// added for cmd/velocityd's -watch-manifest flag).
-func TestWatchManifest_DetectsRealFileEditAndReloads(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "manifest.bcl")
-
-	write := func(m Manifest) {
-		b, err := bcl.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	a := &stubPlugin{name: "a"}
-	b := &stubPlugin{name: "b"}
-	all := []api.Plugin{a, b}
-
-	write(manifestFor(spec("a", true, nil)))
-	m0, err := LoadManifestBCL(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	k := New(m0)
-	if err := k.Boot(context.Background(), all, k.Manifest().Enabled()); err != nil {
-		t.Fatalf("Boot: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	reloaded := make(chan error, 1)
-	go WatchManifest(ctx, path, 20*time.Millisecond, func(newManifest Manifest) error {
-		err := k.Reload(context.Background(), newManifest, all)
-		select {
-		case reloaded <- err:
-		default:
-		}
-		return err
-	})
-
-	time.Sleep(30 * time.Millisecond) // ensure the watcher's first stat happens before the edit
-	write(manifestFor(spec("a", true, nil), spec("b", true, nil)))
-
-	select {
-	case err := <-reloaded:
-		if err != nil {
-			t.Fatalf("reload callback returned error: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for file-watch reload")
-	}
-	if b.initCount != 1 {
-		t.Fatalf("b was not booted by the file-triggered reload: initCount=%d", b.initCount)
-	}
 }

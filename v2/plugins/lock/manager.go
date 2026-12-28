@@ -13,7 +13,7 @@ import (
 // generic service, not a distinct capability.
 
 func (p *Plugin) AcquireEntryLock(ctx context.Context, entryID, userID string, ttl time.Duration) (release func(context.Context) error, err error) {
-	h, err := p.Acquire(ctx, fmt.Sprintf("entry:%s:user:%s", entryID, userID), ttl)
+	h, err := p.Acquire(ctx, fmt.Sprintf("entry:%s", entryID), ttl)
 	if err != nil {
 		return nil, err
 	}
@@ -25,7 +25,7 @@ func (p *Plugin) IsEntryLocked(ctx context.Context, entryID string) (bool, error
 }
 
 func (p *Plugin) AcquireStageLock(ctx context.Context, stageID, userID string, ttl time.Duration) (release func(context.Context) error, err error) {
-	h, err := p.Acquire(ctx, fmt.Sprintf("stage:%s:user:%s", stageID, userID), ttl)
+	h, err := p.Acquire(ctx, fmt.Sprintf("stage:%s", stageID), ttl)
 	if err != nil {
 		return nil, err
 	}

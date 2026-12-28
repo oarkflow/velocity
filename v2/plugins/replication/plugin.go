@@ -36,9 +36,10 @@ func NewPlugin(nodeID, bindAddr, seed string) *Plugin {
 	return &Plugin{nodeID: nodeID, bindAddr: bindAddr, seed: seed}
 }
 
-func (p *Plugin) Name() string           { return "replication" }
-func (p *Plugin) Version() string        { return "0.1.0" }
-func (p *Plugin) Dependencies() []string { return nil }
+func (p *Plugin) Name() string                   { return "replication" }
+func (p *Plugin) Version() string                { return "0.1.0" }
+func (p *Plugin) Dependencies() []string         { return nil }
+func (p *Plugin) OptionalDependencies() []string { return []string{"kv", "object"} }
 
 func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	cfg := k.Config().Scoped(p.Name())
@@ -61,6 +62,7 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 	p.bindAddr = bindAddr
 
 	p.transport = NewTransport(nodeID, bindAddr)
+	p.transport.SetToken(cfg.String("cluster_token", ""), cfg.Bool("allow_unauthenticated", false))
 
 	if err := k.Registry().Provide("replication.transport", p.transport); err != nil {
 		return fmt.Errorf("replication: %w", err)
@@ -80,6 +82,16 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 
 	if p.enableFanout {
 		p.fanout = newFanout(p.membership, p.transport, p.log)
+		if svc, ok := k.Registry().Lookup("kv"); ok {
+			if kv, ok := svc.(api.KVService); ok {
+				p.fanout.kv = kv
+			}
+		}
+		if svc, ok := k.Registry().Lookup("object"); ok {
+			if obj, ok := svc.(api.ObjectService); ok {
+				p.fanout.object = obj
+			}
+		}
 		p.fanout.subscribe(k.Events())
 	}
 

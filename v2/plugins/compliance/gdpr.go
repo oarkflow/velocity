@@ -152,6 +152,9 @@ func (p *Plugin) Anonymize(ctx context.Context, resource string) error {
 		return fmt.Errorf("%w: cannot anonymize %q", errNotInitialized, resource)
 	}
 
+	if protectedResource(resource) {
+		return fmt.Errorf("compliance: refusing to mask/anonymize protected resource %q", resource)
+	}
 	data, ok, err := p.storage.Get(ctx, []byte(resource))
 	if err != nil {
 		return fmt.Errorf("compliance: reading %q for anonymization: %w", resource, err)
