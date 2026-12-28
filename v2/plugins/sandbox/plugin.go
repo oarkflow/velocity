@@ -124,10 +124,10 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 		}
 	}
 
-	// Detect a real OS-level sandbox tool once. macOS uses sandbox-exec,
-	// Linux uses bubblewrap (bwrap) — absence of either (or running on a
-	// platform with neither, e.g. Windows) just means SandboxModeRestricted,
-	// never a failure to boot.
+	// Detect and probe a real OS-level sandbox tool once. macOS uses
+	// sandbox-exec, Linux uses bubblewrap (bwrap) — absence or runtime
+	// refusal (for example, unavailable namespaces) falls back to
+	// SandboxModeRestricted, never a failure to boot.
 	// Only trusted system paths — never PATH lookup (planted bwrap attack).
 	switch runtime.GOOS {
 	case "darwin":
@@ -149,6 +149,12 @@ func (p *Plugin) Init(ctx context.Context, k api.Kernel) error {
 			p.log.Warn("sandbox: bwrap present but probe failed (namespaces unavailable?); falling back to restricted-env-only", "tool", p.bwrapTool)
 		}
 		p.bwrapTool = ""
+	}
+	if p.osSandboxTool != "" && !probeSandboxExec(p.osSandboxTool) {
+		if p.log != nil {
+			p.log.Warn("sandbox: sandbox-exec present but probe failed (OS policy unavailable?); falling back to restricted-env-only", "tool", p.osSandboxTool)
+		}
+		p.osSandboxTool = ""
 	}
 	// Windows (and any other platform) has no OS-level sandbox wired up
 	// here — real equivalents exist (Job Objects, AppContainer) but are a
@@ -347,6 +353,21 @@ func sandboxExecProfile(workDir string, resolved ...string) string {
 (allow mach-lookup)
 (allow signal (target self))
 `, execPath, workDir, execPath, workDir)
+}
+
+// probeSandboxExec detects hosts where the binary exists but policy
+// application is forbidden (common inside nested sandboxes/CI workers).
+// A successful probe is required before Run reports OS-level isolation.
+func probeSandboxExec(tool string) bool {
+	truePath := "/usr/bin/true"
+	if _, err := os.Stat(truePath); err != nil {
+		truePath = "/bin/true"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tool, "-p", sandboxExecProfile(os.TempDir(), truePath), truePath)
+	cmd.Env = []string{}
+	return cmd.Run() == nil
 }
 
 // standardBwrapROBindCandidates lists the typical FHS paths a dynamically
